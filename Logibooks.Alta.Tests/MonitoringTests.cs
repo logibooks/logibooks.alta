@@ -327,6 +327,55 @@ public sealed class MonitoringTests
             .And.Contain(parcel.Id.ToString()).And.Contain(MainDec.ToString()));
     }
 
+    [TestCase("2026-11-18T23:40:00Z", "2026-11-19T02:40:00+03:00", null)]
+    [TestCase("2026-11-19T02:40:00+03:00", "2026-11-18T23:40:00Z", null)]
+    [TestCase("2026-11-18T08:30:00Z", "2026-11-18T11:30:00+03:00", "2026-11-18T08:30:00Z")]
+    [TestCase("2026-11-18T08:30:00Z", null, null)]
+    [TestCase(null, "2026-11-18T08:30:00Z", null)]
+    public async Task SendsDecisionTimeOnlyWhenLinkedShipmentsAgreeOnTheWrittenDay(
+        string? firstDate, string? secondDate, string? expectedDate)
+    {
+        using var monitor = new MonitoringFixture();
+        var first = Parcel("0001") with { Id = Guid.Parse("00000000-0000-0000-0000-000000000001") };
+        var second = Parcel(first.Number) with { Id = Guid.Parse("00000000-0000-0000-0000-000000000002") };
+        monitor.Put(Snapshot("CMR-1", first, second));
+        var shipments = DecisionShipmentXml(first, firstDate) + DecisionShipmentXml(second, secondDate);
+        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
+
+        await monitor.PollAsync();
+
+        var decisionAt = monitor.Submissions.Single().Assignments.Single().Decision.DecisionAt;
+        var expected = expectedDate is null
+            ? (DateTimeOffset?)null
+            : DateTimeOffset.Parse(expectedDate, CultureInfo.InvariantCulture);
+        Assert.That(decisionAt, Is.EqualTo(expected));
+        Assert.That(decisionAt?.Offset, Is.EqualTo(expected?.Offset));
+    }
+
+    [Test]
+    public async Task DefersAssignmentWhenLinkedShipmentsDisagreeOnTheDecisionInstant()
+    {
+        using var monitor = new MonitoringFixture();
+        var first = Parcel("0001");
+        var second = Parcel(first.Number);
+        monitor.Put(Snapshot("CMR-1", first, second));
+        var shipments = DecisionShipmentXml(first, "2026-11-18T08:30:00Z") +
+            DecisionShipmentXml(second, "2026-11-18T08:31:00Z");
+        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
+
+        await monitor.PollAsync();
+
+        Assert.That(monitor.Submissions, Is.Empty);
+        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
+        Assert.That(warning, Does.Contain("TaxBase_DecisionDate").And.Contain(MainDec.ToString()));
+    }
+
+    private static string DecisionShipmentXml(AltaParcel parcel, string? decisionDate)
+    {
+        var date = decisionDate is null ? "" : $"<TaxBase_DecisionDate>{decisionDate}</TaxBase_DecisionDate>";
+        return ShipmentXml(parcel.Id, parcel.Number, date + ValidGoodsLine);
+    }
+
     private static string ShipmentXml(Guid parcelId, string? waybillNumber, string details)
     {
         var numberElement = waybillNumber is null
@@ -535,6 +584,28 @@ public sealed class MonitoringTests
         Assert.That(calls, Is.EqualTo(2));
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task QuartzMonitoringCycleObservesHostAndFiringCancellation(bool cancelHost)
+    {
+        using var hostCancellation = new CancellationTokenSource();
+        using var firingCancellation = new CancellationTokenSource();
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var schedule = new QuartzMonitoringSchedule(clock, token =>
+        {
+            started.SetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }, hostCancellation.Token);
+
+        var cycle = schedule.RunAsync(clock.UtcNow, firingCancellation.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        (cancelHost ? hostCancellation : firingCancellation).Cancel();
+
+        Assert.That(async () => await cycle.WaitAsync(TimeSpan.FromSeconds(5)),
+            Throws.InstanceOf<OperationCanceledException>());
+    }
+
     [Test]
     public async Task FinalQuartzFiringStillSubmitsAfterTheScheduleHasNoNextOccurrence()
     {
@@ -547,7 +618,7 @@ public sealed class MonitoringTests
             }), new CoreUris(false));
 
         var configuration = provider.GetValidated(scheduleFrom: fixture.Clock.UtcNow);
-        var cron = new CronExpression(settings.MonitoringCron) { TimeZone = TimeZoneInfo.Utc };
+        var cron = new CronExpression(settings.MonitoringCron, TimeZoneInfo.Utc);
         var finalFiring = cron.GetNextValidTimeAfter(fixture.Clock.UtcNow)!.Value;
         fixture.Put(Snapshot("CMR-1", Parcel("0001")));
         var monitor = fixture.CreateMonitor(provider);
@@ -567,7 +638,7 @@ public sealed class MonitoringTests
     {
         var options = new ServiceOptions();
         var zone = TimeZoneInfo.FindSystemTimeZoneById(options.MonitoringTimeZone);
-        var cron = new CronExpression(options.MonitoringCron) { TimeZone = zone };
+        var cron = new CronExpression(options.MonitoringCron, zone);
         var cursor = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var localHours = new List<int>();
         for (var i = 0; i < 7; i++)
