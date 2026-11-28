@@ -2,10 +2,8 @@
 // All rights reserved.
 // This file is a part of Logibooks Alta adapter
 
-using System.Collections.Specialized;
 using Logibooks.Alta.Configuration;
 using Quartz;
-using Quartz.Impl;
 
 namespace Logibooks.Alta.Monitoring;
 
@@ -14,6 +12,7 @@ internal sealed class QuartzMonitoringSchedule(
 {
     private const string ContextKey = "Alta monitoring";
     private readonly object _gate = new();
+    private StandaloneSchedulerFactory? _factory;
     private IScheduler? _scheduler;
     private DateTimeOffset _lastCompletedAt;
     private bool _running;
@@ -21,38 +20,38 @@ internal sealed class QuartzMonitoringSchedule(
 
     public async Task StartAsync(ServiceOptions settings)
     {
-        var factory = new StdSchedulerFactory(new NameValueCollection
-        {
-            ["quartz.scheduler.instanceName"] = $"Alta monitoring {Guid.NewGuid():N}",
-            ["quartz.threadPool.maxConcurrency"] = "2",
-            ["quartz.jobStore.type"] = "Quartz.Simpl.RAMJobStore, Quartz"
-        });
-        _scheduler = await factory.GetScheduler(stoppingToken);
+        _factory = QuartzSchedulerBuilder.Create(quartz => quartz
+            .ConfigureScheduler(options => options.InstanceName = $"Alta monitoring {Guid.NewGuid():N}")
+            .UseDefaultThreadPool(maxConcurrency: 2)
+            .UseInMemoryStore()).Build();
+        _scheduler = await _factory.GetScheduler(stoppingToken);
         _scheduler.Context[ContextKey] = this;
         var job = JobBuilder.Create<MonitoringJob>().WithIdentity("alta-poll").Build();
         _lastCompletedAt = clock.GetUtcNow();
         var trigger = TriggerBuilder.Create().WithIdentity("alta-cron")
             .WithCronSchedule(settings.MonitoringCron, cron => cron
                 .InTimeZone(TimeZoneInfo.FindSystemTimeZoneById(settings.MonitoringTimeZone))
-                .WithMisfireHandlingInstructionDoNothing())
+                .WithMisfireInstruction(CronTriggerMisfireInstruction.DoNothing))
             .Build();
-        await _scheduler.ScheduleJob(job, trigger, stoppingToken);
+        await _scheduler.ScheduleJob(job, trigger, cancellationToken: stoppingToken);
         await _scheduler.Start(stoppingToken);
     }
 
-    internal async Task RunAsync(DateTimeOffset scheduledAt)
+    internal async Task RunAsync(DateTimeOffset scheduledAt, CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
             // Quartz can dispatch a firing late, after the cycle it overlapped has finished.
-            if (_stopped || stoppingToken.IsCancellationRequested || _running || scheduledAt < _lastCompletedAt)
+            if (_stopped || stoppingToken.IsCancellationRequested || cancellationToken.IsCancellationRequested ||
+                _running || scheduledAt < _lastCompletedAt)
                 return;
             _running = true;
         }
 
         try
         {
-            await runCycle(stoppingToken);
+            using var cycleCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, cancellationToken);
+            await runCycle(cycleCancellation.Token);
         }
         finally
         {
@@ -68,17 +67,25 @@ internal sealed class QuartzMonitoringSchedule(
     {
         lock (_gate)
             _stopped = true;
-        if (_scheduler is not null)
-            await _scheduler.Shutdown(waitForJobsToComplete: true);
+        try
+        {
+            if (_scheduler is not null)
+                await _scheduler.Shutdown(waitForJobsToComplete: true);
+        }
+        finally
+        {
+            if (_factory is not null)
+                await _factory.DisposeAsync();
+        }
     }
 
     public sealed class MonitoringJob : IJob
     {
-        public async Task Execute(IJobExecutionContext context)
+        public async ValueTask Execute(IJobExecutionContext context, CancellationToken cancellationToken)
         {
             var schedule = (QuartzMonitoringSchedule)context.Scheduler.Context[ContextKey]!;
             if (context.ScheduledFireTimeUtc is { } scheduledAt)
-                await schedule.RunAsync(scheduledAt);
+                await schedule.RunAsync(scheduledAt, cancellationToken);
         }
     }
 }
