@@ -82,14 +82,11 @@ internal sealed class RuntimeConfigurationProvider : IRuntimeConfigurationProvid
         }
         var errors = new List<string>();
 
-        var cron = service.MonitoringCron?.Trim() ?? "";
-        var hasCron = CronExpression.IsValidExpression(cron);
-        if (!hasCron)
+        if (!CronExpression.TryParse(service.MonitoringCron?.Trim() ?? "", out var cron))
             errors.Add("Service.MonitoringCron must be a valid Quartz cron expression");
         if (!TimeZoneInfo.TryFindSystemTimeZoneById(service.MonitoringTimeZone?.Trim() ?? "", out var zone))
             errors.Add("Service.MonitoringTimeZone must identify a time zone available on this host");
-        else if (hasCron && scheduleFrom is { } from &&
-            new CronExpression(cron) { TimeZone = zone }.GetNextValidTimeAfter(from) is null)
+        else if (cron is not null && scheduleFrom is { } from && cron.WithTimeZone(zone).GetNextValidTimeAfter(from) is null)
             errors.Add("Service.MonitoringCron must schedule a future firing");
 
         if (databases.MaxConcurrentProbes is < 1 or > 32)

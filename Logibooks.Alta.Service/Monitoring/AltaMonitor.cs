@@ -340,11 +340,15 @@ internal sealed class AltaMonitor(
             return null;
         }
 
-        var time = linked.All(item => item.Shipment.DecisionAt.HasValue) ? first.Shipment.DecisionAt : null;
+        // Equal instants can represent different written dates when the offsets cross midnight.
+        DateTimeOffset? decisionAt = first.Shipment.DecisionAt is { } firstDecisionAt &&
+            linked.All(item => item.Shipment.DecisionAt?.Date == firstDecisionAt.Date)
+                ? firstDecisionAt
+                : null;
         var weights = linked.Select(item => item.Shipment.WeightKg ?? item.Parcel.WeightKg).Distinct().Take(2).ToArray();
         failure = null;
         return new AltaAssignment(observation.ParcelNumber, first.Shipment.Goods,
-            new AltaDecision(observation.DecisionCode, declaration.Procedure!, time), first.Shipment.Payments,
+            new AltaDecision(observation.DecisionCode, declaration.Procedure!, decisionAt), first.Shipment.Payments,
             weights.Length == 1 ? weights[0] : null);
     }
 
