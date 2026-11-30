@@ -14,8 +14,10 @@ internal static class Program
         Logibooks.Alta.DevTool
           import --cmr <cmr> <archive.zip|parcel.xml>
           declare --cmr <cmr> --dec <number> --procedure <code> [--parcel <number> ...]
+          redeclare --cmr <cmr> --dec <new number> --procedure <code> [--parcel <number> ...]
           decide --cmr <cmr> --dec <number> --code <1..99> [--parcel <number>] [--weight-kg <kg>]
 
+        Without --parcel, redeclare assigns every parcel in the CMR to the new DEC.
         Set ALTA_DEV_WRITER_CONNECTION_STRING for the marked development database.
         """;
 
@@ -64,7 +66,7 @@ internal static class Program
         var parsed = command switch
         {
             "import" => CommandOptions.Parse(options, allowFile: true, "cmr"),
-            "declare" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "procedure", "parcel"),
+            "declare" or "redeclare" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "procedure", "parcel"),
             "decide" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "code", "parcel", "weight-kg"),
             _ => throw new InvalidDataException(Usage)
         };
@@ -77,13 +79,14 @@ internal static class Program
         }
 
         var number = NativeValues.Required(parsed.One("dec"), "DEC number", 25);
-        if (command == "declare")
+        if (command is "declare" or "redeclare")
         {
             var procedure = NativeValues.Procedure(parsed.One("procedure")!);
             var parcels = parsed.Many("parcel").Select(value => NativeValues.Required(value, "Parcel number", 30)).ToArray();
             if (parcels.Distinct(StringComparer.OrdinalIgnoreCase).Count() != parcels.Length)
                 throw new InvalidDataException("Specify each parcel only once.");
-            return DevelopmentStore.RunAsync(connection, store => store.DeclareAsync(cmr, number, procedure, parcels));
+            return DevelopmentStore.RunAsync(connection,
+                store => store.DeclareAsync(cmr, number, procedure, parcels, allowReassignment: command == "redeclare"));
         }
 
         var code = NativeValues.Code(parsed.One("code")!, "Decision code");

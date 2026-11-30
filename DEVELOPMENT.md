@@ -70,6 +70,14 @@ dotnet run --project $tool -- decide --cmr CMR-42 --dec 10000000/251126/0000042 
 
 Use the CMR, procedure, and parcel numbers from your register and choose DEC numbers unused by Core. Wait for the next adapter cycle between decisions. In **Решения о выпуске**, verify the goods, line totals, weight change, and final release from **Синхронизация**. Keep a second parcel unlinked until these checks are complete so the register stays on the worklist. Declare it with a new DEC. With no `--parcel` flags, `declare` takes all currently unlinked parcels and `decide` updates all members of the selected DEC.
 
+Use `redeclare` to assign a new DEC to every parcel in a register, including parcels that already have a DEC.
+
+```powershell
+dotnet run --project $tool -- redeclare --cmr CMR-42 --dec 10000000/271126/0000043 --procedure 40
+```
+
+Supply one or more `--parcel` flags to reassign only those parcels. Use `decide` with the new DEC number to replay decision changes after reassignment. To replace a release already recorded in Core, use a DEC number with a later registration date and keep the CMR on the Alta worklist.
+
 The tool preserves quantities from the export, including fractions. Core applies its own validation to submitted decisions, including its whole-unit quantity rule.
 
 For a standalone executable, run `dotnet publish .\Logibooks.Alta.DevTool -c Release --self-contained false` on Windows. Run `Logibooks.Alta.DevTool.exe` with the same arguments and writer connection setting.
@@ -81,6 +89,8 @@ Reset uses the active SQL reader and writer passwords. If either password change
 ### Visual Studio Docker Compose project
 
 Open `Logibooks.Alta.sln` with Visual Studio Container Tools and the .NET 10 SDK. Set `docker-compose` as the startup project, select **Logibooks (debug Alta)**, and press F5. The profile starts the full Compose stack and runs Alta with monitoring enabled under the debugger. The **Docker Compose** profile starts SQL Server and Adminer. **Docker Compose (Adminer)** also opens Adminer in the browser.
+
+The **Logibooks (debug Alta)** profile reads `Core.Enabled`, `Core.Email`, and `Core.Password` from `Logibooks.Alta.Service/appsettings.Development.local.json`. Use `scripts/Start-Development.ps1` to create the file if needed, then enter credentials for an account with the `adapter-alta` role. Compose sets the Core URL to `http://localhost:8080` and provides the SQL connection for the Docker network.
 
 After preparing the local configuration with the helper, start `Logibooks.Alta.Service` with the **Alta (Windows development)** profile to debug the Windows process. From PowerShell, use:
 

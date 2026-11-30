@@ -71,29 +71,34 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
         return $"{cmr}: imported {added}, reused {imported.Count - added}.";
     }
 
-    public async Task<string> DeclareAsync(string cmr, string number, string procedure, string[] parcelNumbers)
+    public async Task<string> DeclareAsync(string cmr, string number, string procedure, string[] parcelNumbers,
+        bool allowReassignment)
     {
         var declaration = await FindDeclarationAsync(number);
         var parcels = await ReadParcelsAsync(cmr, includeXml: declaration is null);
+        if (allowReassignment && parcels.Count == 0)
+            throw new InvalidDataException($"No parcels in {cmr}.");
         if (declaration is not null)
         {
             if (declaration.Cmr != cmr || declaration.Number != number || declaration.Procedure != procedure)
                 throw new InvalidDataException($"DEC {number} already belongs to a different declaration.");
             var members = parcels.Values.Where(parcel => parcel.DeclarationId == declaration.Id).ToArray();
-            if (parcelNumbers.Length > 0 && !parcelNumbers.ToHashSet(StringComparer.Ordinal)
-                    .SetEquals(members.Select(parcel => parcel.Number)))
+            var selectionMatches = parcelNumbers.Length > 0
+                ? parcelNumbers.ToHashSet(StringComparer.Ordinal).SetEquals(members.Select(parcel => parcel.Number))
+                : !allowReassignment || members.Length == parcels.Count;
+            if (!selectionMatches)
                 throw new InvalidDataException($"DEC {number} already has a different parcel selection.");
             return $"{cmr}: reused DEC {number} with {members.Length} parcels.";
         }
 
         var selected = (parcelNumbers.Length == 0
-                ? parcels.Values.Where(parcel => parcel.DeclarationId is null)
+                ? parcels.Values.Where(parcel => allowReassignment || parcel.DeclarationId is null)
                 : parcelNumbers.Select(parcel => FindParcel(parcels, cmr, parcel)))
             .OrderBy(parcel => parcel.Number, StringComparer.Ordinal).ToArray();
         if (selected.Length == 0)
             throw new InvalidDataException($"No unlinked parcels in {cmr}.");
-        if (selected.Any(parcel => parcel.DeclarationId.HasValue))
-            throw new InvalidDataException("The parcel selection contains a parcel already linked to a DEC.");
+        if (!allowReassignment && selected.FirstOrDefault(parcel => parcel.DeclarationId.HasValue) is { } linked)
+            throw new InvalidDataException($"Parcel {linked.Number} in {cmr} is already linked to a DEC. Use redeclare to reassign it.");
 
         var id = Guid.NewGuid();
         var xml = IndPostXml.BuildDeclaration(cmr, number, procedure,
