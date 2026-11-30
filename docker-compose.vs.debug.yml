@@ -4,5 +4,14 @@
 
 services:
   alta:
-    environment:
+    # Replace the environment map so standalone Compose's Core credentials cannot shadow the JSON.
+    environment: !override
+      DOTNET_ENVIRONMENT: Development
       Service__Enabled: "true"
+      Service__MonitoringCron: ${ALTA_TEST_MONITORING_CRON:-0/15 * * * * ?}
+      LOGIBOOKS_ALTA_CONFIG_PATH: /app/appsettings.Development.local.json
+      DOTNET_USE_POLLING_FILE_WATCHER: "true"
+      Core__BaseUrl: http://localhost:8080
+      Databases__Targets__0__Name: reestr_1
+      Databases__Targets__0__ConnectionString: >-
+        ${ALTA_SQL_CONNECTION_STRING:-Server=mssql,1433;Database=reestr_1;User ID=logibooks;Password="${ALTA_DB_PASSWORD:-}";Encrypt=True;TrustServerCertificate=True}
