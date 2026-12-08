@@ -235,8 +235,72 @@ public sealed class MonitoringTests
         string? listRegNum, string? documentRegNum, string? expected) =>
         Assert.That(AltaSourceValues.ReadDeclarationNumber(listRegNum, documentRegNum), Is.EqualTo(expected));
 
-    [TestCase(null, "10", "ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent")]
-    [TestCase(" ", "10", "ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent")]
+    [TestCase(null)]
+    [TestCase("")]
+    [TestCase(" \t")]
+    public async Task MissingDeclarationNumberWarnsOnceAndKeepsRetriesWithoutBlockingLaterDeclarations(string? number)
+    {
+        using var monitor = new MonitoringFixture();
+        var deferred = new[] { Parcel("0001"), Parcel("0002"), Parcel("0003") };
+        var laterDec = Guid.NewGuid();
+        var later = Parcel("0004", laterDec);
+        var snapshot = Snapshot("CMR-1", [.. deferred, later]);
+        var declarations = snapshot.Declarations.ToDictionary(pair => pair.Key, pair => pair.Value);
+        declarations[MainDec] = declarations[MainDec] with { Number = number };
+        snapshot = snapshot with { Declarations = declarations };
+        monitor.Put(snapshot);
+
+        await monitor.PollAsync();
+
+        Assert.That(monitor.Submissions.Single().DecCode, Is.EqualTo(laterDec.ToString("N")));
+        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(later.Number));
+        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
+        Assert.That(warning, Does.Contain("CMR-1").And.Contain($"DOCGID {MainDec}")
+            .And.Contain("Missing DEC number").And.Contain("ExpressCargoDeclarationList.RegNum and Docs.REGNUM")
+            .And.Contain("3 affected parcel(s)"));
+
+        await monitor.PollAsync();
+        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(1));
+
+        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
+        await monitor.PollAsync();
+        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(2));
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+
+        declarations[MainDec] = declarations[MainDec] with { Number = "RECOVERED-DEC" };
+        monitor.Put(snapshot);
+        monitor.Clock.UtcNow += TimeSpan.FromMinutes(2);
+        await monitor.PollAsync();
+
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
+        Assert.That(monitor.Submissions.Last().DecCode, Is.EqualTo("RECOVERED-DEC"));
+        Assert.That(monitor.Submissions.Last().Assignments.Select(item => item.ParcelNumber),
+            Is.EqualTo(deferred.Select(parcel => parcel.Number)));
+        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task MissingDeclarationNumbersWarnSeparatelyForEachDecWithItsOwnParcelCount()
+    {
+        using var monitor = new MonitoringFixture();
+        var secondDec = Guid.NewGuid();
+        var snapshot = Snapshot("CMR-1", Parcel("0001"), Parcel("0002"), Parcel("0003", secondDec));
+        monitor.Put(snapshot with
+        {
+            Declarations = snapshot.Declarations.ToDictionary(pair => pair.Key, pair => pair.Value with { Number = null })
+        });
+
+        await monitor.PollAsync();
+
+        Assert.That(monitor.Submissions, Is.Empty);
+        var warnings = monitor.Logger.Entries.Where(entry => entry.Level == LogLevel.Warning).ToArray();
+        Assert.That(warnings, Has.Length.EqualTo(2));
+        Assert.That(warnings.Single(entry => entry.Message.Contains(MainDec.ToString())).Message,
+            Does.Contain("CMR-1").And.Contain("2 affected parcel(s)"));
+        Assert.That(warnings.Single(entry => entry.Message.Contains(secondDec.ToString())).Message,
+            Does.Contain("CMR-1").And.Contain("1 affected parcel(s)"));
+    }
+
     [TestCase("DEC-1", null, "Missing customs procedure in ExpressCargoDeclarationList.CustomsModeCode")]
     [TestCase("DEC-1", "invalid", "Invalid customs procedure in ExpressCargoDeclarationList.CustomsModeCode")]
     public async Task InvalidDeclarationFieldsDeferTheAssignmentWithASpecificWarning(
