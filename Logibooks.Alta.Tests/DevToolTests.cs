@@ -7,12 +7,113 @@ using System.Text;
 using System.Xml.Linq;
 using Logibooks.Alta.Database;
 using Logibooks.Alta.DevTool;
+using Microsoft.Data.SqlClient;
 
 namespace Logibooks.Alta.Tests;
 
 [TestFixture]
 public sealed class DevToolTests
 {
+    [Test]
+    public void EmptySavedDeclarationCannotBeReused() =>
+        Assert.That(() => IndPostXml.ReadDeclarationMembers(Encoding.UTF8.GetBytes("<AltaExpressCargoDeclaration/>"), "CMR-42", "DEC-1"),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("GoodsShipment_HouseShipment").And.Message.Contains("CMR-42").And.Message.Contains("DEC-1"));
+
+    [Test]
+    public void InvalidSavedTimestampIdentifiesTheRecordAndSourceField() =>
+        Assert.That(() => IndPostXml.ValidateDecisionAt(new Dictionary<string, string?> { ["00042"] = "invalid" },
+            NativeValues.DecisionAt("2026-12-09T08:30:00Z"), "CMR-42", "DEC-1"),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("TaxBase_DecisionDate").And.Message.Contains("CMR-42")
+                .And.Message.Contains("DEC-1").And.Message.Contains("00042"));
+
+    [TestCase("2026-12-09T08:30:00Z")]
+    [TestCase("2026-12-09T11:30:00.1234567+03:00")]
+    [TestCase("2026-12-09T11:30:00-03:00")]
+    public async Task DecisionAtIsWrittenToEveryShipmentAndValidatedOnReuse(string timestamp)
+    {
+        using var source = new MemoryStream(CoreBytes(false, "00042", "CMR-42", "2026-11-25"));
+        var parcel = IndPostXml.ReadParcel(source, "CMR-42", "test");
+        var decisionAt = NativeValues.DecisionAt(timestamp);
+        var xml = IndPostXml.BuildDeclaration("CMR-42", "DEC-1", "40",
+            [(Guid.NewGuid(), parcel), (Guid.NewGuid(), parcel with { Number = "00043" })], decisionAt);
+        var members = IndPostXml.ReadDeclarationMembers(xml, "CMR-42", "DEC-1");
+        IndPostXml.ValidateDecisionAt(members, decisionAt, "CMR-42", "DEC-1");
+        IndPostXml.ValidateDecisionAt(members, null, "CMR-42", "DEC-1");
+        Assert.That(() => IndPostXml.ValidateDecisionAt(members, decisionAt.AddMinutes(1), "CMR-42", "DEC-1"),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("TaxBase_DecisionDate"));
+        using var stream = new MemoryStream(xml);
+        var parsed = await AltaDeclarationDocument.ReadAsync(stream, CancellationToken.None);
+        Assert.That(parsed.Shipments.Values.SelectMany(matches => matches).All(shipment =>
+            shipment.Shipment!.DecisionAt!.Value.EqualsExact(decisionAt)), Is.True);
+    }
+
+    [TestCase("")]
+    [TestCase("2026-12-09")]
+    [TestCase("2026-12-09T11:30:00")]
+    [TestCase("2026-02-30T11:30:00Z")]
+    [TestCase("2026-12-09T11:30:00+15:00")]
+    public void DecisionAtRequiresAValidIsoTimestampWithOffset(string timestamp) =>
+        Assert.That(() => NativeValues.DecisionAt(timestamp), Throws.TypeOf<InvalidDataException>().With.Message.Contains("--decision-at"));
+
+    [Test]
+    public void SavedMembershipUsesTrimmedOrdinalNumbersWithoutGuidReferences()
+    {
+        var xml = Encoding.UTF8.GetBytes("""
+            <AltaExpressCargoDeclaration xmlns="urn:alta">
+              <GoodsShipment_HouseShipment><IndGid>wrong</IndGid><HouseWaybillDetails_PrDocumentNumber>&#x2003;000Ab c&#xA0;</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>000ab c</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            </AltaExpressCargoDeclaration>
+            """);
+        var members = IndPostXml.ReadDeclarationMembers(xml, "CMR-42", "DEC-1");
+        Assert.That(members.Keys, Is.EquivalentTo(new[] { "000Ab c", "000ab c" }));
+        Assert.That(members.ContainsKey("Ab c"), Is.False);
+        Assert.That(() => IndPostXml.ValidateDecisionAt(members, NativeValues.DecisionAt("2026-12-09T08:30:00Z"), "CMR-42", "DEC-1"),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("immutable XML"));
+    }
+
+    [Test]
+    public async Task MarkedDevelopmentDatabaseUsesSavedMembershipAfterReferencesChange()
+    {
+        var settings = Environment.GetEnvironmentVariable("LOGIBOOKS_ALTA_DEVTOOL_SQL_TEST_CONNECTION");
+        if (string.IsNullOrWhiteSpace(settings))
+            Assert.Ignore("Set LOGIBOOKS_ALTA_DEVTOOL_SQL_TEST_CONNECTION to run the rollback-only DevTool SQL test against a marked development database.");
+        await using var connection = new SqlConnection(settings);
+        await connection.OpenAsync();
+        await DevelopmentDatabase.RequireMarkerAsync(connection);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+        var store = new DevelopmentStore(connection, transaction);
+        var cmr = "TEST" + Guid.NewGuid().ToString("N")[..12];
+        var dec = "TEST" + Guid.NewGuid().ToString("N")[..20];
+        var laterDec = "TEST" + Guid.NewGuid().ToString("N")[..20];
+        using var first = new MemoryStream(CoreBytes(false, "00042", cmr, "2026-11-25"));
+        using var second = new MemoryStream(CoreBytes(false, "00043", cmr, "2026-11-25"));
+        await store.ImportAsync(cmr, [IndPostXml.ReadParcel(first, cmr, "first"), IndPostXml.ReadParcel(second, cmr, "second")]);
+        var time = NativeValues.DecisionAt("2026-12-09T08:30:00Z");
+        var otherCmr = cmr.ToLowerInvariant();
+        using var other = new MemoryStream(CoreBytes(false, "00042", otherCmr, "2026-11-25"));
+        await store.ImportAsync(otherCmr, [IndPostXml.ReadParcel(other, otherCmr, "other CMR")]);
+        await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time);
+        await using var change = new SqlCommand("UPDATE dbo.IndPostList SET REESTRGID='invalid' WHERE AVIANUM=@cmr;", connection, transaction);
+        change.Parameters.AddWithValue("@cmr", cmr);
+        await change.ExecuteNonQueryAsync();
+        Assert.That(await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time), Does.Contain("reused"));
+        Assert.That(async () => await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time.AddHours(1)),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("TaxBase_DecisionDate"));
+        Assert.That(await store.DecideAsync(cmr, dec, 11, null, null), Does.Contain("updated 1 of 1"));
+        Assert.That(await store.DeclareAsync(cmr, laterDec, "40", [], false, time.AddHours(1)), Does.Contain("for 1 parcels"));
+        Assert.That(async () => await store.DeclareAsync(cmr, laterDec + "x", "40", ["00042"], false),
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("already linked"));
+        var redeclared = "TEST" + Guid.NewGuid().ToString("N")[..20];
+        Assert.That(await store.DeclareAsync(cmr, redeclared, "40", [], true, time.AddHours(2)), Does.Contain("for 2 parcels"));
+        Assert.That(await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time), Does.Contain("reused"));
+        Assert.That(await store.DecideAsync(cmr, dec, 10, "00042", 2.5m), Does.Contain("updated 1 of 1"));
+        await using var saved = new SqlCommand("SELECT d.BLOB FROM dbo.Docs d JOIN dbo.ExpressCargoDeclarationList e ON e.DOCGID=d.GID WHERE e.RegNum=@dec;", connection, transaction);
+        saved.Parameters.AddWithValue("@dec", dec);
+        var xml = (byte[])(await saved.ExecuteScalarAsync())!;
+        IndPostXml.ValidateDecisionAt(IndPostXml.ReadDeclarationMembers(xml, cmr, dec), time, cmr, dec);
+        await transaction.RollbackAsync();
+    }
+
     [TestCase("0")]
     [TestCase("1")]
     [TestCase("01")]
@@ -44,9 +145,9 @@ public sealed class DevToolTests
         var parcelId = Guid.NewGuid();
         using var declaration = new MemoryStream(IndPostXml.BuildDeclaration("CMR-42", "10000000/251126/0000042", "40",
             [(parcelId, parcel)]));
-        var shipments = await AltaDeclarationDocument.ReadAsync(declaration, new HashSet<Guid> { parcelId },
+        var shipments = await AltaDeclarationDocument.ReadAsync(declaration,
             CancellationToken.None);
-        var shipment = shipments.Shipments[parcelId].Shipment!;
+        var shipment = shipments.Shipments["00042"].Single().Shipment!;
         Assert.Multiple(() =>
         {
             Assert.That(parcel.WeightKg, Is.EqualTo(1.25m));
@@ -72,9 +173,11 @@ public sealed class DevToolTests
     }
 
     [TestCase("00043", "CMR-42", true)]
+    [TestCase("ABC", "CMR-42", true, "abc")]
     [TestCase("00042", "CMR-42", false)]
     [TestCase("00043", "CMR-OTHER", false)]
-    public void ReadsNestedArchiveAndRejectsDuplicateOrMixedCmr(string secondNumber, string secondCmr, bool valid)
+    public void ReadsNestedArchiveAndRejectsDuplicateOrMixedCmr(string secondNumber, string secondCmr, bool valid,
+        string firstNumber = "00042")
     {
         var path = Path.Combine(Path.GetTempPath(), $"alta-{Guid.NewGuid():N}.zip");
         try
@@ -84,14 +187,14 @@ public sealed class DevToolTests
             {
                 var first = archive.CreateEntry("no-payment-73860/IndPost_00042.xml");
                 using (var entry = first.Open())
-                    entry.Write(CoreBytes(true, "00042", "CMR-42", "2026-11-25"));
+                    entry.Write(CoreBytes(true, firstNumber, "CMR-42", "2026-11-25"));
                 var second = archive.CreateEntry("no-payment-73860/second.xml");
                 using (var entry = second.Open())
                     entry.Write(CoreBytes(false, secondNumber, secondCmr, "2026-11-25"));
             }
             if (valid)
                 Assert.That(IndPostXml.ReadExport(path, "CMR-42").Select(parcel => parcel.Number),
-                    Is.EqualTo(new[] { "00042", "00043" }));
+                    Is.EqualTo(new[] { firstNumber, secondNumber }));
             else
                 Assert.That(() => IndPostXml.ReadExport(path, "CMR-42"), Throws.TypeOf<InvalidDataException>());
         }

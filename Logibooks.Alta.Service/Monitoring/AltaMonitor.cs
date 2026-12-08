@@ -100,31 +100,10 @@ internal sealed class AltaMonitor(
             var size = Math.Min(cmrs.Length - offset, state.ReadLimits.GetValueOrDefault(cmrs[offset], RegistersPerRead));
             var group = cmrs[offset..(offset + size)];
             var now = clock.GetUtcNow();
-            var projection = new Dictionary<string,
-                (Dictionary<string, Delivery> Deliveries, IGrouping<Guid, Delivery>[] DueDeclarations)>(StringComparer.Ordinal);
             AltaSourceRead read;
             try
             {
-                // Read both tables by CMR, then compare the full register before selecting any DEC XML.
-                read = await source.ReadAsync(target, group, snapshots =>
-                {
-                    foreach (var snapshot in snapshots)
-                    {
-                        state.Registers.TryGetValue(snapshot.Cmr, out var baseline);
-                        var deliveries = CompareSnapshot(target, snapshot, baseline);
-                        var dueDeclarations = deliveries.Values.Where(item => item.IsDue(now))
-                            .GroupBy(item => item.Observation.Declaration.Id).ToArray();
-                        projection.Add(snapshot.Cmr, (deliveries, dueDeclarations));
-                    }
-
-                    // Reuse the due DEC groups for submission. Request each DOCGID once in this SQL read.
-                    return projection.Values.SelectMany(register => register.DueDeclarations)
-                        .GroupBy(declaration => declaration.Key)
-                        .ToDictionary(declaration => declaration.Key,
-                            declaration => declaration.SelectMany(group => group)
-                                .SelectMany(item => item.Observation.Parcels)
-                                .Select(parcel => parcel.Id).ToHashSet());
-                }, token);
+                read = await source.ReadAsync(target, group, token);
             }
             catch (Exception exception) when (!token.IsCancellationRequested)
             {
@@ -157,13 +136,14 @@ internal sealed class AltaMonitor(
             if (!IsCurrent(configuration, target, scope, token))
                 return;
 
-            // Keep every delivery in the baseline after the SQL transaction completes.
-            foreach (var snapshot in read.Registers)
-                state.Registers[snapshot.Cmr] = new RegisterState(snapshot, projection[snapshot.Cmr].Deliveries);
-
             foreach (var snapshot in read.Registers)
             {
-                var declarations = projection[snapshot.Cmr].DueDeclarations;
+                state.Registers.TryGetValue(snapshot.Cmr, out var baseline);
+                var current = CompareSnapshot(target, snapshot, baseline, read, now);
+                state.Registers[snapshot.Cmr] = current;
+                var declarations = current.Deliveries.Values.Where(delivery => delivery.IsDue(now) &&
+                        !string.IsNullOrWhiteSpace(delivery.Observation.Declaration.Number))
+                    .GroupBy(delivery => delivery.Observation.Declaration.Id);
                 if (!await SubmitDeclarationsAsync(configuration, scope, target, snapshot.Cmr, declarations, read, token))
                 {
                     if (IsCurrent(configuration, target, scope, token) &&
@@ -191,87 +171,144 @@ internal sealed class AltaMonitor(
         }
     }
 
-    private Dictionary<string, Delivery> CompareSnapshot(RuntimeDatabaseTarget target, AltaRegisterSnapshot snapshot,
-        RegisterState? baseline)
+    private RegisterState CompareSnapshot(RuntimeDatabaseTarget target, AltaRegisterSnapshot snapshot,
+        RegisterState? baseline, AltaSourceRead read, DateTimeOffset now)
     {
-        var current = new Dictionary<string, Delivery>(StringComparer.Ordinal);
-        var parcels = snapshot.Parcels.Values.Where(parcel => parcel.Number.Length > 0)
-            .GroupBy(parcel => parcel.Number, StringComparer.Ordinal);
-        foreach (var group in parcels)
+        var current = new Dictionary<(Guid DecId, string Number), Delivery>();
+        var discoveries = new Dictionary<Guid, Discovery>();
+        var parcels = snapshot.Parcels.Values.Where(parcel => parcel.Number.Trim().Length > 0)
+            .GroupBy(parcel => parcel.Number.Trim(), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.OrderBy(parcel => parcel.Id).ToArray(), StringComparer.Ordinal);
+        var changed = parcels.Where(group => group.Value.Any(parcel =>
+                baseline?.Snapshot.Parcels.GetValueOrDefault(parcel.Id) != parcel))
+            .Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
+        var previousByDec = baseline?.Deliveries.GroupBy(pair => pair.Key.DecId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
+        foreach (var declaration in snapshot.Declarations.Values)
         {
-            var observation = ResolveObservation(snapshot, group, out var failure);
-            if (observation is null)
+            var discovery = baseline?.Discoveries.GetValueOrDefault(declaration.Id) ?? new Discovery();
+            discoveries.Add(declaration.Id, discovery);
+            // Preserve acknowledgements even if XML membership temporarily disappears. Only table changes reset them.
+            foreach (var (key, previous) in previousByDec?.GetValueOrDefault(declaration.Id) ?? [])
             {
-                if (failure is not null)
-                    logger.LogDebug("Deferred Alta {DatabaseTarget} / {Cmr} / {ParcelNumber}: {Reason}",
-                        target.Name, snapshot.Cmr, group.Key, failure);
+                if (parcels.TryGetValue(key.Number, out var rows))
+                {
+                    var observation = new Observation(key.Number, declaration, rows);
+                    current.Add(key, previous with { Observation = observation });
+                }
+            }
+            if (string.IsNullOrWhiteSpace(declaration.Number))
+            {
+                if (discovery.IsDue(now))
+                {
+                    logger.LogWarning("Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: Missing DEC number " +
+                        "(ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent); parcel count unknown",
+                        target.Name, snapshot.Cmr, declaration.Id);
+                    discovery.Defer(now);
+                }
+                continue;
+            }
+            read.DeclarationDetails.TryGetValue(declaration.Id, out var details);
+            var failure = details is null
+                ? "Missing Docs record with DOCTYP ExpressCargoDeclaration"
+                : details.Failure;
+            if (failure is not null)
+            {
+                if (discovery.Initialized)
+                    discovery.PendingNumbers.UnionWith(changed);
+                if (discovery.IsDue(now))
+                {
+                    Warn(failure);
+                    discovery.Defer(now);
+                }
                 continue;
             }
 
-            // Existing DEC records are immutable for polling. A new linked DEC or a changed linked IndPost row
-            // queues this number. A row that disappears or unlinks does not by itself create a Core assignment.
-            if (baseline?.Deliveries.TryGetValue(group.Key, out var previous) == true &&
-                observation.Declaration.Id == previous.Observation.Declaration.Id &&
-                observation.Parcels.All(parcel => baseline.Snapshot.Parcels.GetValueOrDefault(parcel.Id) == parcel))
-                current.Add(group.Key, previous with { Observation = observation });
-            else
-                current.Add(group.Key, new Delivery(observation));
+            var failures = new List<string>(details!.MembershipFailures ?? []);
+            var numbers = details.ShipmentNumbers ?? details.Shipments.Keys.Cast<string?>().ToArray();
+            var due = discovery.IsDue(now);
+            var discover = new HashSet<string>(StringComparer.Ordinal);
+            var retryPositions = due ? discovery.FindRetryPositions(numbers) : [];
+            var unresolved = new Dictionary<int, string?>();
+            for (var index = 0; index < numbers.Count; index++)
+            {
+                var number = numbers[index];
+                if (string.IsNullOrEmpty(number) || !parcels.ContainsKey(number))
+                {
+                    if (due && (!discovery.Initialized || retryPositions.Contains(index)))
+                        unresolved.Add(index, number);
+                    continue;
+                }
+                if (due && (!discovery.Initialized || retryPositions.Contains(index)))
+                    discover.Add(number);
+            }
+            foreach (var number in details.Shipments.Keys)
+            {
+                if (!parcels.TryGetValue(number, out var rows))
+                {
+                    failures.Add($"XML HouseWaybillDetails_PrDocumentNumber '{number}' has no matching IndPostList.Num in this CMR");
+                    continue;
+                }
+                var key = (declaration.Id, number);
+                var rowChanged = changed.Contains(number) || due && discovery.PendingNumbers.Contains(number);
+                if (rowChanged || discover.Contains(number) && !current.ContainsKey(key))
+                {
+                    current[key] = new Delivery(new Observation(number, declaration, rows));
+                    discovery.PendingNumbers.Remove(number);
+                }
+            }
+            if (failures.Count > 0 && discovery.Initialized)
+                discovery.PendingNumbers.UnionWith(changed.Where(number => !details.Shipments.ContainsKey(number)));
+            if (due)
+            {
+                discovery.UnresolvedShipments.Clear();
+                foreach (var entry in unresolved)
+                    discovery.UnresolvedShipments.Add(entry.Key, entry.Value);
+                if (numbers.Count > 0)
+                    discovery.Initialized = true;
+                if (failures.Count > 0)
+                {
+                    foreach (var reason in failures)
+                        Warn(reason);
+                    discovery.Defer(now);
+                }
+                else
+                {
+                    discovery.ResetBackoff();
+                    discovery.PendingNumbers.Clear();
+                    discovery.PendingNumbers.TrimExcess();
+                }
+            }
+
+            void Warn(string reason) => logger.LogWarning(
+                "Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: {Reason}",
+                target.Name, snapshot.Cmr, declaration.Id, reason);
         }
-        return current;
+        return new RegisterState(snapshot, current, discoveries);
     }
 
-    private static Observation? ResolveObservation(AltaRegisterSnapshot snapshot, IGrouping<string, AltaParcel> parcels,
-        out string? failure)
-    {
-        failure = null;
-        var linked = new List<AltaParcel>();
-        AltaDeclaration? declaration = null;
-        var decisionCode = 0;
-        foreach (var parcel in parcels.OrderBy(parcel => parcel.Id))
-        {
-            if (parcel.DeclarationReference is null)
-                continue;
-            if (AltaSourceValues.ReadDeclarationReference(parcel.DeclarationReference) is not { } id)
-            {
-                failure = string.IsNullOrWhiteSpace(parcel.DeclarationReference)
-                    ? $"Missing DEC reference in IndPostList.REESTRGID for IndPost {parcel.Id}"
-                    : $"Invalid DEC reference in IndPostList.REESTRGID for IndPost {parcel.Id} (expected a DEC GUID)";
-                return null;
-            }
-            if (!snapshot.Declarations.TryGetValue(id, out var dec))
-            {
-                failure = $"DEC {id} referenced by IndPostList.REESTRGID for IndPost {parcel.Id} is missing from ExpressCargoDeclarationList for this CMR";
-                return null;
-            }
-            if (!int.TryParse(parcel.Decision, NumberStyles.None, CultureInfo.InvariantCulture, out var code) ||
-                code is < 1 or > 99)
-            {
-                failure = string.IsNullOrWhiteSpace(parcel.Decision)
-                    ? $"Missing customs decision code in IndPostList.DECISION for IndPost {parcel.Id}"
-                    : $"Invalid customs decision code in IndPostList.DECISION for IndPost {parcel.Id} (expected an integer from 1 to 99)";
-                return null;
-            }
-            if (declaration is not null && declaration.Id != dec.Id)
-            {
-                failure = $"Conflicting IndPostList.REESTRGID links for IndPost {linked[0].Id} and {parcel.Id}";
-                return null;
-            }
-            if (declaration is not null && decisionCode != code)
-            {
-                failure = $"Conflicting IndPostList.DECISION codes for IndPost {linked[0].Id} and {parcel.Id}";
-                return null;
-            }
-            declaration = dec;
-            decisionCode = code;
-            linked.Add(parcel);
-        }
-        return declaration is null ? null : new Observation(parcels.Key, declaration, decisionCode, linked);
-    }
-
-    private AltaAssignment? BuildAssignment(string databaseTarget, string cmr, Observation observation,
+    private static AltaAssignment? BuildAssignment(Observation observation,
         AltaSourceRead read, out string? failure)
     {
         var declaration = observation.Declaration;
+        var decisionCode = 0;
+        foreach (var parcel in observation.Parcels)
+        {
+            if (!int.TryParse(parcel.Decision, NumberStyles.None, CultureInfo.InvariantCulture, out var code) || code is < 1 or > 99)
+            {
+                failure = string.IsNullOrWhiteSpace(parcel.Decision)
+                    ? $"Missing customs decision code in IndPostList.DECISION for IndPost {parcel.Id}, DEC {declaration.Id}"
+                    : $"Invalid customs decision code in IndPostList.DECISION for IndPost {parcel.Id}, DEC {declaration.Id} (expected an integer from 1 to 99)";
+                return null;
+            }
+            if (decisionCode != 0 && decisionCode != code)
+            {
+                failure = $"Conflicting IndPostList.DECISION codes for parcel {observation.ParcelNumber}, DEC {declaration.Id}";
+                return null;
+            }
+            decisionCode = code;
+        }
         if (!short.TryParse(declaration.Procedure, NumberStyles.None, CultureInfo.InvariantCulture, out _))
         {
             failure = string.IsNullOrWhiteSpace(declaration.Procedure)
@@ -292,58 +329,51 @@ internal sealed class AltaMonitor(
             return null;
         }
 
-        var linked = new List<(AltaParcel Parcel, AltaShipment Shipment)>();
-        foreach (var parcel in observation.Parcels)
+        if (!details.Shipments.TryGetValue(observation.ParcelNumber, out var matches))
         {
-            if (!details.Shipments.TryGetValue(parcel.Id, out var result))
-            {
-                failure = $"DEC {declaration.Id} XML has no GoodsShipment_HouseShipment with IndGid matching IndPost {parcel.Id}";
-                return null;
-            }
+            failure = $"DEC {declaration.Id} XML has no HouseWaybillDetails_PrDocumentNumber matching IndPostList.Num '{observation.ParcelNumber}'";
+            return null;
+        }
+        var shipments = new List<AltaShipment>();
+        foreach (var result in matches)
+        {
             if (result.Shipment is not { } shipment)
             {
-                failure = $"DEC {declaration.Id} XML for IndPost {parcel.Id}: {result.Failure}";
+                failure = $"DEC {declaration.Id} XML for parcel {observation.ParcelNumber}: {result.Failure}";
                 return null;
             }
-            if (shipment.Number != parcel.Number)
-            {
-                var reason = string.IsNullOrEmpty(shipment.Number)
-                    ? "Missing DEC XML field HouseWaybillDetails_PrDocumentNumber"
-                    : "DEC XML HouseWaybillDetails_PrDocumentNumber does not match IndPostList.Num";
-                logger.LogDebug("Alta {DatabaseTarget} / {Cmr} / {ParcelNumber}: {Reason} for DEC {DecId}, IndPost {IndPostId}",
-                    databaseTarget, cmr, parcel.Number, reason, declaration.Id, parcel.Id);
-            }
-            linked.Add((parcel, shipment));
+            shipments.Add(shipment);
         }
 
-        var first = linked[0];
-        if (linked.Any(item => !item.Shipment.Payments.SequenceEqual(first.Shipment.Payments)))
+        var first = shipments[0];
+        if (shipments.Any(item => !item.Payments.SequenceEqual(first.Payments)))
         {
             failure = $"Conflicting DEC XML CustomsPaymentDetails across shipments for DEC {declaration.Id}";
             return null;
         }
-        var knownTimes = linked.Select(item => item.Shipment.DecisionAt).OfType<DateTimeOffset>().Distinct().Take(2).ToArray();
+        var knownTimes = shipments.Select(item => item.DecisionAt).OfType<DateTimeOffset>().Distinct().Take(2).ToArray();
         if (knownTimes.Length > 1)
         {
             failure = $"Conflicting DEC XML TaxBase_DecisionDate values across shipments for DEC {declaration.Id}";
             return null;
         }
 
-        if (linked.Any(item => !item.Shipment.Goods.SequenceEqual(first.Shipment.Goods)))
+        if (shipments.Any(item => !item.Goods.SequenceEqual(first.Goods)))
         {
             failure = $"Conflicting DEC XML GoodsItemDetails across shipments for DEC {declaration.Id}";
             return null;
         }
 
         // Equal instants can represent different written dates when the offsets cross midnight.
-        DateTimeOffset? decisionAt = first.Shipment.DecisionAt is { } firstDecisionAt &&
-            linked.All(item => item.Shipment.DecisionAt?.Date == firstDecisionAt.Date)
+        DateTimeOffset? decisionAt = first.DecisionAt is { } firstDecisionAt &&
+            shipments.All(item => item.DecisionAt?.Date == firstDecisionAt.Date)
                 ? firstDecisionAt
                 : null;
-        var weights = linked.Select(item => item.Shipment.WeightKg ?? item.Parcel.WeightKg).Distinct().Take(2).ToArray();
+        var weights = shipments.SelectMany(shipment => observation.Parcels.Select(parcel => shipment.WeightKg ?? parcel.WeightKg))
+            .Distinct().Take(2).ToArray();
         failure = null;
-        return new AltaAssignment(observation.ParcelNumber, first.Shipment.Goods,
-            new AltaDecision(observation.DecisionCode, declaration.Procedure!, decisionAt), first.Shipment.Payments,
+        return new AltaAssignment(observation.ParcelNumber, first.Goods,
+            new AltaDecision(decisionCode, declaration.Procedure!, decisionAt), first.Payments,
             weights.Length == 1 ? weights[0] : null);
     }
 
@@ -353,21 +383,10 @@ internal sealed class AltaMonitor(
     {
         foreach (var declaration in declarations)
         {
-            if (string.IsNullOrWhiteSpace(declaration.First().Observation.Declaration.Number))
-            {
-                logger.LogWarning("Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: Missing DEC number " +
-                    "(ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent); {ParcelCount} affected parcel(s)",
-                    target.Name, cmr, declaration.Key, declaration.Count());
-                var now = clock.GetUtcNow();
-                foreach (var delivery in declaration)
-                    delivery.Defer(now);
-                continue;
-            }
-
             var ready = new List<(Delivery Delivery, AltaAssignment Assignment)>();
             foreach (var delivery in declaration.OrderBy(item => item.Observation.ParcelNumber, StringComparer.Ordinal))
             {
-                var assignment = BuildAssignment(target.Name, cmr, delivery.Observation, read, out var failure);
+                var assignment = BuildAssignment(delivery.Observation, read, out var failure);
                 if (assignment is null)
                 {
                     logger.LogWarning("Deferred Alta {DatabaseTarget} / {Cmr} / {ParcelNumber}: {Reason}",
@@ -398,8 +417,8 @@ internal sealed class AltaMonitor(
                     delivery.Handled = true;
                     if (item.Outcome == "error")
                     {
-                        logger.LogWarning("Core rejected Alta {DatabaseTarget} / {Cmr} / {ParcelNumber}: {Code} {Message}",
-                            target.Name, cmr, delivery.Observation.ParcelNumber, item.Code,
+                        logger.LogWarning("Core rejected Alta {DatabaseTarget} / {Cmr} / {ParcelNumber} / DEC {Dec} ({DecId}): {Code} {Message}",
+                            target.Name, cmr, delivery.Observation.ParcelNumber, decNumber, declaration.Key, item.Code,
                             SensitiveDataSanitizer.Sanitize(item.Message ?? "", configuration));
                     }
                 }
@@ -494,17 +513,67 @@ internal sealed class AltaMonitor(
         }
     }
 
-    private sealed record RegisterState(AltaRegisterSnapshot Snapshot, Dictionary<string, Delivery> Deliveries);
+    private sealed record RegisterState(AltaRegisterSnapshot Snapshot,
+        Dictionary<(Guid DecId, string Number), Delivery> Deliveries, Dictionary<Guid, Discovery> Discoveries);
 
-    private sealed record Observation(string ParcelNumber, AltaDeclaration Declaration, int DecisionCode,
+    private sealed record Observation(string ParcelNumber, AltaDeclaration Declaration,
         IReadOnlyList<AltaParcel> Parcels);
 
-    private sealed record Delivery(Observation Observation)
+    private sealed record Discovery : RetryState
+    {
+        public bool Initialized { get; set; }
+        public Dictionary<int, string?> UnresolvedShipments { get; } = [];
+        public HashSet<string> PendingNumbers { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<int> FindRetryPositions(IReadOnlyList<string?> numbers)
+        {
+            var selected = new HashSet<int>();
+            var matched = new HashSet<int>();
+            // Preserve each occurrence before following numbers moved by inserted/removed shipments.
+            foreach (var (position, number) in UnresolvedShipments)
+                if (position < numbers.Count && string.Equals(numbers[position], number, StringComparison.Ordinal))
+                {
+                    selected.Add(position);
+                    matched.Add(position);
+                }
+            var positions = numbers.Select((number, position) => (Number: number, Position: position))
+                .Where(item => !string.IsNullOrEmpty(item.Number))
+                .GroupBy(item => item.Number!, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => new Queue<int>(group.Select(item => item.Position)), StringComparer.Ordinal);
+            foreach (var (position, number) in UnresolvedShipments)
+            {
+                if (matched.Contains(position) || number is null || !positions.TryGetValue(number, out var candidates))
+                    continue;
+                while (candidates.TryPeek(out var candidate) && selected.Contains(candidate))
+                    candidates.Dequeue();
+                if (candidates.TryDequeue(out var current))
+                {
+                    selected.Add(current);
+                    matched.Add(position);
+                }
+            }
+            // A missing/corrected number can recover in its old position. Removed positions retire.
+            foreach (var position in UnresolvedShipments.Keys)
+                if (!matched.Contains(position) && position < numbers.Count)
+                    selected.Add(position);
+            return selected;
+        }
+    }
+
+    private sealed record Delivery(Observation Observation) : RetryState;
+
+    private abstract record RetryState
     {
         private DateTimeOffset _nextAttempt;
         private int _retries;
         public bool Handled { get; set; }
         public bool IsDue(DateTimeOffset now) => !Handled && now >= _nextAttempt;
+
+        public void ResetBackoff()
+        {
+            _nextAttempt = default;
+            _retries = 0;
+        }
 
         public void Defer(DateTimeOffset now)
         {

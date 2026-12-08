@@ -17,9 +17,11 @@ internal sealed record AltaShipment(
 
 internal readonly record struct AltaShipmentRead(AltaShipment? Shipment, string? Failure = null);
 
-internal sealed record AltaDeclarationDetails(IReadOnlyDictionary<Guid, AltaShipmentRead> Shipments, string? Failure = null)
+internal sealed record AltaDeclarationDetails(
+    IReadOnlyDictionary<string, IReadOnlyList<AltaShipmentRead>> Shipments, string? Failure = null,
+    IReadOnlyList<string>? MembershipFailures = null, IReadOnlyList<string?>? ShipmentNumbers = null)
 {
-    public AltaDeclarationDetails(string failure) : this(ReadOnlyDictionary<Guid, AltaShipmentRead>.Empty, failure)
+    public AltaDeclarationDetails(string failure) : this(ReadOnlyDictionary<string, IReadOnlyList<AltaShipmentRead>>.Empty, failure)
     {
     }
 }
@@ -31,8 +33,7 @@ internal static class AltaDeclarationDocument
 
     static AltaDeclarationDocument() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-    public static async Task<AltaDeclarationDetails> ReadAsync(Stream stream,
-        IReadOnlySet<Guid> parcelIds, CancellationToken token)
+    public static async Task<AltaDeclarationDetails> ReadAsync(Stream stream, CancellationToken token)
     {
         using var reader = XmlReader.Create(stream, new XmlReaderSettings
         {
@@ -54,18 +55,36 @@ internal static class AltaDeclarationDocument
         if (document.Root is not { } root || root.Name.LocalName != "AltaExpressCargoDeclaration")
             return new AltaDeclarationDetails("DEC XML in Docs.BLOB must have an AltaExpressCargoDeclaration root element");
 
-        var shipments = new Dictionary<Guid, AltaShipmentRead>();
+        var shipments = new Dictionary<string, List<AltaShipmentRead>>(StringComparer.Ordinal);
+        var failures = new List<string>();
+        var numbers = new List<string?>();
+        var identities = new HashSet<(string Number, Guid Id)>();
+        var index = 0;
         foreach (var shipment in Children(root, "GoodsShipment_HouseShipment"))
         {
             token.ThrowIfCancellationRequested();
-            if (AltaSourceValues.ReadDeclarationReference(Value(shipment, "IndGid")) is not { } id || !parcelIds.Contains(id))
+            index++;
+            var number = Value(shipment, "HouseWaybillDetails_PrDocumentNumber");
+            numbers.Add(number);
+            if (string.IsNullOrEmpty(number))
+            {
+                failures.Add($"Missing GoodsShipment_HouseShipment #{index}/HouseWaybillDetails_PrDocumentNumber");
                 continue;
-
-            // Duplicate shipments for the same IndPost document make the assignment ambiguous.
-            if (!shipments.TryAdd(id, ReadShipment(shipment)))
-                shipments[id] = new(null, "Multiple GoodsShipment_HouseShipment elements have the same IndGid");
+            }
+            if (!shipments.TryGetValue(number, out var matches))
+                shipments.Add(number, matches = []);
+            // IndGid detects repeated source shipments only; it never selects or gates membership.
+            var duplicate = AltaSourceValues.ReadDeclarationReference(Value(shipment, "IndGid")) is { } id &&
+                !identities.Add((number, id));
+            matches.Add(duplicate
+                ? new(null, "Multiple GoodsShipment_HouseShipment elements have the same HouseWaybillDetails_PrDocumentNumber and IndGid")
+                : ReadShipment(shipment));
         }
-        return new AltaDeclarationDetails(shipments);
+        if (index == 0)
+            return new AltaDeclarationDetails("Missing GoodsShipment_HouseShipment elements in DEC XML Docs.BLOB");
+        return new AltaDeclarationDetails(shipments.ToDictionary(pair => pair.Key,
+            pair => (IReadOnlyList<AltaShipmentRead>)pair.Value, StringComparer.Ordinal),
+            MembershipFailures: failures, ShipmentNumbers: numbers);
     }
 
     private static AltaShipmentRead ReadShipment(XElement shipment)
