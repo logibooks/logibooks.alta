@@ -272,11 +272,6 @@ internal sealed class AltaMonitor(
         AltaSourceRead read, out string? failure)
     {
         var declaration = observation.Declaration;
-        if (string.IsNullOrWhiteSpace(declaration.Number))
-        {
-            failure = $"Missing DEC number for DEC {declaration.Id} (ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent)";
-            return null;
-        }
         if (!short.TryParse(declaration.Procedure, NumberStyles.None, CultureInfo.InvariantCulture, out _))
         {
             failure = string.IsNullOrWhiteSpace(declaration.Procedure)
@@ -358,6 +353,17 @@ internal sealed class AltaMonitor(
     {
         foreach (var declaration in declarations)
         {
+            if (string.IsNullOrWhiteSpace(declaration.First().Observation.Declaration.Number))
+            {
+                logger.LogWarning("Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: Missing DEC number " +
+                    "(ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent); {ParcelCount} affected parcel(s)",
+                    target.Name, cmr, declaration.Key, declaration.Count());
+                var now = clock.GetUtcNow();
+                foreach (var delivery in declaration)
+                    delivery.Defer(now);
+                continue;
+            }
+
             var ready = new List<(Delivery Delivery, AltaAssignment Assignment)>();
             foreach (var delivery in declaration.OrderBy(item => item.Observation.ParcelNumber, StringComparer.Ordinal))
             {
