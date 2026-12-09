@@ -15,10 +15,10 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
     private static readonly string SqlWhitespace = new(
         Enumerable.Range(char.MinValue, char.MaxValue + 1).Select(value => (char)value).Where(char.IsWhiteSpace).ToArray());
 
-    private sealed record ParcelRow(string Number, Guid Id, Guid? DeclarationId, string? Decision, double? Weight,
+    private sealed record ParcelRow(string Number, Guid Id, string? Decision, double? Weight,
         byte[]? Xml);
 
-    private sealed record DeclarationRow(Guid Id, string Cmr, string Number, string Procedure);
+    private sealed record DeclarationRow(Guid Id, string Cmr, string Number, string Procedure, byte[]? Xml);
 
     public static async Task<string> RunAsync(string connectionString, Func<DevelopmentStore, Task<string>> operation)
     {
@@ -72,7 +72,7 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
     }
 
     public async Task<string> DeclareAsync(string cmr, string number, string procedure, string[] parcelNumbers,
-        bool allowReassignment)
+        bool allowReassignment, DateTimeOffset? decisionAt = null)
     {
         var declaration = await FindDeclarationAsync(number);
         var parcels = await ReadParcelsAsync(cmr, includeXml: declaration is null);
@@ -82,7 +82,9 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
         {
             if (declaration.Cmr != cmr || declaration.Number != number || declaration.Procedure != procedure)
                 throw new InvalidDataException($"DEC {number} already belongs to a different declaration.");
-            var members = parcels.Values.Where(parcel => parcel.DeclarationId == declaration.Id).ToArray();
+            var membership = IndPostXml.ReadDeclarationMembers(declaration.Xml, cmr, number);
+            var members = membership.Keys.Select(member => FindParcel(parcels, cmr, member)).ToArray();
+            IndPostXml.ValidateDecisionAt(membership, decisionAt, cmr, number);
             var selectionMatches = parcelNumbers.Length > 0
                 ? parcelNumbers.ToHashSet(StringComparer.Ordinal).SetEquals(members.Select(parcel => parcel.Number))
                 : !allowReassignment || members.Length == parcels.Count;
@@ -91,18 +93,19 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
             return $"{cmr}: reused DEC {number} with {members.Length} parcels.";
         }
 
+        var linkedNumbers = allowReassignment ? new HashSet<string>(StringComparer.Ordinal) : await ReadLinkedNumbersAsync(cmr);
         var selected = (parcelNumbers.Length == 0
-                ? parcels.Values.Where(parcel => allowReassignment || parcel.DeclarationId is null)
+                ? parcels.Values.Where(parcel => allowReassignment || !linkedNumbers.Contains(parcel.Number))
                 : parcelNumbers.Select(parcel => FindParcel(parcels, cmr, parcel)))
             .OrderBy(parcel => parcel.Number, StringComparer.Ordinal).ToArray();
         if (selected.Length == 0)
             throw new InvalidDataException($"No unlinked parcels in {cmr}.");
-        if (!allowReassignment && selected.FirstOrDefault(parcel => parcel.DeclarationId.HasValue) is { } linked)
+        if (!allowReassignment && selected.FirstOrDefault(parcel => linkedNumbers.Contains(parcel.Number)) is { } linked)
             throw new InvalidDataException($"Parcel {linked.Number} in {cmr} is already linked to a DEC. Use redeclare to reassign it.");
 
         var id = Guid.NewGuid();
         var xml = IndPostXml.BuildDeclaration(cmr, number, procedure,
-            selected.Select(parcel => (parcel.Id, ReadSource(parcel, cmr))));
+            selected.Select(parcel => (parcel.Id, ReadSource(parcel, cmr))), decisionAt);
         await InsertDocumentAsync(id, DeclarationType, xml, number);
         await using var insert = Command("""
             INSERT dbo.ExpressCargoDeclarationList (DOCGID, AviaNum, RegNum, CustomsModeCode)
@@ -126,11 +129,12 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
             throw new InvalidDataException($"DEC {number} was not found in {cmr}.");
 
         var parcels = await ReadParcelsAsync(cmr, includeXml: false);
+        var membership = IndPostXml.ReadDeclarationMembers(declaration.Xml, cmr, number);
         var selected = parcelNumber is null
-            ? parcels.Values.Where(parcel => parcel.DeclarationId == declaration.Id).ToArray()
+            ? membership.Keys.Select(member => FindParcel(parcels, cmr, member)).ToArray()
             : [FindParcel(parcels, cmr, parcelNumber)];
-        if (selected.Length == 0 || selected.Any(parcel => parcel.DeclarationId != declaration.Id))
-            throw new InvalidDataException($"The parcel selection does not belong to DEC {number}.");
+        if (selected.Length == 0 || selected.Any(parcel => !membership.ContainsKey(parcel.Number)))
+            throw new InvalidDataException($"The parcel selection does not match XML HouseWaybillDetails_PrDocumentNumber for DEC {number} in CMR {cmr}.");
 
         var decision = code.ToString(CultureInfo.InvariantCulture);
         var weightKg = (double?)weight;
@@ -152,25 +156,25 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
     private async Task<Dictionary<string, ParcelRow>> ReadParcelsAsync(string cmr, bool includeXml)
     {
         await using var command = Command("""
-            SELECT p.Num, p.DOCGID, p.REESTRGID, p.DECISION, p.ALLWEIGHT, p.AVIANUM,
+            SELECT p.Num, p.DOCGID, p.DECISION, p.ALLWEIGHT, p.AVIANUM,
                 CASE WHEN @includeXml=1 THEN CONVERT(varbinary(max), d.BLOB) END
             FROM dbo.IndPostList AS p
             LEFT JOIN dbo.Docs AS d ON p.DOCGID=d.GID AND d.DOCTYP='IndPost'
-            WHERE p.AVIANUM=@cmr;
+            WHERE TRIM(@whitespace FROM CONVERT(nvarchar(4000), p.AVIANUM))=@cmr;
             """, ("@includeXml", includeXml), ("@cmr", cmr));
+        command.Parameters.Add("@whitespace", SqlDbType.NVarChar, SqlWhitespace.Length).Value = SqlWhitespace;
         await using var reader = await command.ExecuteReaderAsync();
-        var result = new Dictionary<string, ParcelRow>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, ParcelRow>(StringComparer.Ordinal);
         while (await reader.ReadAsync())
         {
-            if (reader.GetString(5).Trim() != cmr || reader.IsDBNull(0))
-                throw new InvalidDataException($"Ambiguous Alta parcel keys in {cmr}.");
+            if (reader.GetString(4).Trim() != cmr)
+                continue;
+            if (reader.IsDBNull(0))
+                throw new InvalidDataException($"IndPost {reader.GetGuid(1)} in CMR {cmr} has a missing IndPostList.Num.");
             var number = reader.GetString(0).Trim();
-            var reference = reader.IsDBNull(2) ? null : reader.GetString(2).Trim();
-            Guid? declarationId = reference is null ? null : Guid.TryParse(reference, out var id) ? id
-                : throw new InvalidDataException($"Parcel {number} has an invalid DEC reference.");
-            if (!result.TryAdd(number, new ParcelRow(number, reader.GetGuid(1), declarationId,
-                    reader.IsDBNull(3) ? null : reader.GetString(3).Trim(), reader.IsDBNull(4) ? null : reader.GetDouble(4),
-                    reader.IsDBNull(6) ? null : reader.GetFieldValue<byte[]>(6))))
+            if (!result.TryAdd(number, new ParcelRow(number, reader.GetGuid(1),
+                    reader.IsDBNull(2) ? null : reader.GetString(2).Trim(), reader.IsDBNull(3) ? null : reader.GetDouble(3),
+                    reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5))))
                 throw new InvalidDataException($"Parcel {number} is ambiguous in {cmr}.");
         }
         return result;
@@ -179,7 +183,8 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
     private async Task<DeclarationRow?> FindDeclarationAsync(string number)
     {
         await using var command = Command("""
-            SELECT e.DOCGID, e.AviaNum, registration.Number, e.CustomsModeCode
+            SELECT e.DOCGID, e.AviaNum, registration.Number, e.CustomsModeCode,
+                CASE WHEN d.DOCTYP='ExpressCargoDeclaration' THEN CONVERT(varbinary(max), d.BLOB) END
             FROM dbo.ExpressCargoDeclarationList AS e
             LEFT JOIN dbo.Docs AS d ON e.DOCGID=d.GID
             CROSS APPLY (VALUES (COALESCE(
@@ -193,10 +198,32 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
         if (!await reader.ReadAsync())
             return null;
         var result = new DeclarationRow(reader.GetGuid(0), reader.GetString(1).Trim(), reader.GetString(2),
-            reader.GetString(3).Trim());
+            reader.GetString(3).Trim(), reader.IsDBNull(4) ? null : reader.GetFieldValue<byte[]>(4));
         if (await reader.ReadAsync())
             throw new InvalidDataException($"DEC {number} is ambiguous.");
         return result;
+    }
+
+    private async Task<HashSet<string>> ReadLinkedNumbersAsync(string cmr)
+    {
+        await using var command = Command("""
+            SELECT e.DOCGID, e.AviaNum, d.BLOB
+            FROM dbo.ExpressCargoDeclarationList AS e
+            LEFT JOIN dbo.Docs AS d ON d.GID=e.DOCGID AND d.DOCTYP='ExpressCargoDeclaration'
+            WHERE TRIM(@whitespace FROM CONVERT(nvarchar(4000), e.AviaNum))=@cmr;
+            """, ("@cmr", cmr));
+        command.Parameters.Add("@whitespace", SqlDbType.NVarChar, SqlWhitespace.Length).Value = SqlWhitespace;
+        await using var reader = await command.ExecuteReaderAsync();
+        var numbers = new HashSet<string>(StringComparer.Ordinal);
+        while (await reader.ReadAsync())
+        {
+            if (reader.GetString(1).Trim() != cmr)
+                continue;
+            var members = IndPostXml.ReadDeclarationMembers(reader.IsDBNull(2) ? null : reader.GetFieldValue<byte[]>(2),
+                cmr, reader.GetGuid(0).ToString());
+            numbers.UnionWith(members.Keys);
+        }
+        return numbers;
     }
 
     private async Task InsertDocumentAsync(Guid id, string type, byte[] xml, string? registrationNumber = null)

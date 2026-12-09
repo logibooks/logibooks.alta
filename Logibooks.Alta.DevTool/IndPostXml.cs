@@ -30,7 +30,7 @@ internal static class IndPostXml
 
         using var zip = new ZipArchive(file, ZipArchiveMode.Read);
         var parcels = new List<IndPost>();
-        var numbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var numbers = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in zip.Entries.Where(entry => entry.Name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)))
         {
             using var stream = entry.Open();
@@ -81,7 +81,7 @@ internal static class IndPostXml
     }
 
     public static byte[] BuildDeclaration(string cmr, string number, string procedure,
-        IEnumerable<(Guid Id, IndPost Parcel)> parcels)
+        IEnumerable<(Guid Id, IndPost Parcel)> parcels, DateTimeOffset? decisionAt = null)
     {
         var root = new XElement("AltaExpressCargoDeclaration",
             new XElement("RegNum", number),
@@ -90,6 +90,7 @@ internal static class IndPostXml
             parcels.Select(parcel => new XElement("GoodsShipment_HouseShipment",
                 new XElement("IndGid", parcel.Id.ToString("B")),
                 new XElement("HouseWaybillDetails_PrDocumentNumber", parcel.Parcel.Number),
+                decisionAt is { } time ? new XElement("TaxBase_DecisionDate", time.ToString("o", CultureInfo.InvariantCulture)) : null,
                 parcel.Parcel.Goods.Select(goods => new XElement("GoodsItemDetails",
                     new XElement("GoodsDescription", goods.Description),
                     goods.TnVed is null ? null : new XElement("GoodsTNVEDCode", goods.TnVed),
@@ -101,6 +102,61 @@ internal static class IndPostXml
         using var reader = XmlReader.Create(stream, ReaderSettings());
         while (reader.Read()) { }
         return bytes;
+    }
+
+    public static IReadOnlyDictionary<string, string?> ReadDeclarationMembers(byte[]? xml, string cmr, string number)
+    {
+        if (xml is null)
+            throw new InvalidDataException($"DEC {number} in CMR {cmr} has no saved Docs.BLOB XML.");
+        using var stream = new MemoryStream(xml);
+        using var reader = XmlReader.Create(stream, ReaderSettings());
+        XElement? root;
+        try
+        {
+            root = XDocument.Load(reader).Root;
+        }
+        catch (XmlException exception)
+        {
+            throw new InvalidDataException($"DEC {number} in CMR {cmr} has malformed Docs.BLOB XML (line {exception.LineNumber}, position {exception.LinePosition}).");
+        }
+        if (root?.Name.LocalName != "AltaExpressCargoDeclaration")
+            throw new InvalidDataException($"DEC {number} in CMR {cmr} requires an AltaExpressCargoDeclaration root in Docs.BLOB.");
+        var result = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var shipment in root.Elements().Where(element => element.Name.LocalName == "GoodsShipment_HouseShipment"))
+        {
+            var parcel = shipment.Elements().FirstOrDefault(element => element.Name.LocalName == "HouseWaybillDetails_PrDocumentNumber")?.Value.Trim();
+            if (string.IsNullOrEmpty(parcel))
+                throw new InvalidDataException($"DEC {number} in CMR {cmr} has a missing HouseWaybillDetails_PrDocumentNumber.");
+            var date = shipment.Elements().FirstOrDefault(element => element.Name.LocalName == "TaxBase_DecisionDate")?.Value.Trim();
+            if (!result.TryAdd(parcel, date))
+                throw new InvalidDataException($"DEC {number} in CMR {cmr} has duplicate HouseWaybillDetails_PrDocumentNumber '{parcel}'.");
+        }
+        if (result.Count == 0)
+            throw new InvalidDataException($"DEC {number} in CMR {cmr} has no GoodsShipment_HouseShipment elements in Docs.BLOB.");
+        return result;
+    }
+
+    public static void ValidateDecisionAt(IReadOnlyDictionary<string, string?> members, DateTimeOffset? decisionAt,
+        string cmr, string number)
+    {
+        if (decisionAt is not { } expected)
+            return;
+        foreach (var (parcel, raw) in members)
+        {
+            DateTimeOffset saved;
+            if (string.IsNullOrEmpty(raw))
+                throw new InvalidDataException($"DEC {number} in CMR {cmr}, parcel {parcel}: missing immutable XML TaxBase_DecisionDate; use a new DEC number.");
+            try
+            {
+                saved = NativeValues.DecisionAt(raw);
+            }
+            catch (InvalidDataException)
+            {
+                throw new InvalidDataException($"DEC {number} in CMR {cmr}, parcel {parcel}: invalid XML TaxBase_DecisionDate (expected an ISO timestamp with offset).");
+            }
+            if (!saved.EqualsExact(expected))
+                throw new InvalidDataException($"DEC {number} in CMR {cmr}, parcel {parcel}: different immutable XML TaxBase_DecisionDate; use a new DEC number.");
+        }
     }
 
     public static byte[] Serialize(XElement document)
@@ -144,6 +200,12 @@ internal static class IndPostXml
 
 internal static class NativeValues
 {
+    public static DateTimeOffset DecisionAt(string value) =>
+        value.Length > 19 && (value.EndsWith('Z') || value[^6] is '+' or '-') &&
+        DateTimeOffset.TryParseExact(value, ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mm:ssK"],
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out var time)
+            ? time : throw new InvalidDataException("Invalid --decision-at: expected an ISO timestamp with an explicit offset, for example 2026-12-09T14:30:00+03:00.");
+
     private static readonly Encoding Cyrillic = CodePagesEncodingProvider.Instance.GetEncoding(1251,
         EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)!;
 

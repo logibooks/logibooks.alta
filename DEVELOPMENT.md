@@ -112,3 +112,10 @@ Logibooks.Alta.Adapter.exe /Uninstall
 ```
 
 Install, rollback, and uninstall commands return a clear unsupported-platform error on Linux. Uninstall removes service registration but preserves ProgramData configuration.
+## XML membership and decision timestamps
+
+DevTool reads existing DEC membership from saved XML HouseWaybillDetails_PrDocumentNumber values, using trimmed ordinal parcel numbers within the CMR. Reuse, selection, and decide keep working after REESTRGID changes. New development declarations still write those references for compatibility. declare selects parcels absent from existing DEC XML; redeclare permits reassignment. Existing DEC XML remains immutable, including when decide updates IndPost decisions or weights.
+
+Both declare and redeclare accept --decision-at '2026-12-09T14:30:00+03:00' to set every generated shipment's TaxBase_DecisionDate. Use distinct times to exercise same-day DEC precedence when Core supports it. The timestamp must include an offset or Z. Omitting it preserves the previous behavior. When reusing an existing DEC, a supplied timestamp must match its immutable XML values, including the offset; use a new DEC number for a different timestamp.
+
+The optional LOGIBOOKS_ALTA_DEVTOOL_SQL_TEST_CONNECTION test setting enables a DevTool regression against a marked development database. The test uses a unique CMR and rolls back all its writes.

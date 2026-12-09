@@ -18,8 +18,9 @@ Use the same three lines with `#` comments in YAML and dotenv configuration file
 
 ## Alta polling
 
-- Treat existing records in `ExpressCargoDeclarationList` as immutable. Queue assignments when a linked DEC first appears or when a linked `IndPostList` row is new or changes. Establish the initial snapshot for each monitored CMR and submit its existing linked assignments.
+- Treat existing records in `ExpressCargoDeclarationList` as immutable. Discover eligible assignments on the initial snapshot and when a numbered DEC first appears. Queue changes to matching `IndPostList` rows and retain unresolved assignments for retries.
 - Scope both tables by `AVIANUM`. Track IndPost rows by `DOCGID` and compare the assignment fields `Num`, `REESTRGID`, `DECISION`, and `ALLWEIGHT`.
-- Select assignments using the table snapshots. Read DEC XML on demand for selected assignments and pending retries. XML changes alone do not queue submissions.
+- Resolve each DEC number from `ExpressCargoDeclarationList.RegNum`, then `Docs.REGNUM`. Read and parse XML for every numbered DEC by `DOCGID` / `Docs.GID` and `DOCTYP = ExpressCargoDeclaration`, once per successful SQL read. Skip XML for unnumbered DECs and log once per due attempt with database target, CMR, DOCGID, and `parcel count unknown`.
 - Group due assignments by DEC `DOCGID` within each CMR. Parse each requested DEC XML once per successful SQL read and submit all ready assignments in one logical Core request for that DEC. Source DECs with the same registration number each use their own request.
-- Match a shipment within the linked DEC by XML `IndGid` and `IndPostList.DOCGID` alone. Reject duplicate matches and send `IndPostList.Num` to Core. Log a missing or mismatched XML `HouseWaybillDetails_PrDocumentNumber` at Debug and continue submission if the assignment is otherwise valid.
+- Match XML `HouseWaybillDetails_PrDocumentNumber` to `IndPostList.Num` within the same CMR, trimming Unicode whitespace and comparing ordinally. Preserve case, leading zeros, and internal characters. `REESTRGID` and `IndGid` never select or gate membership. Diagnose missing/unmatched numbers and defer invalid or conflicting assignments without blocking unrelated DECs.
+- Track acknowledgements and retries by CMR + DEC DOCGID + parcel number. Multiple source DECs may contain the same parcel. Submit all ready, due assignments for one DOCGID in one logical request without a size limit. Reading unchanged XML or XML changes alone must not queue fresh submissions.

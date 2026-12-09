@@ -24,7 +24,6 @@ internal sealed record AltaSourceRead(
 internal interface IAltaSource
 {
     Task<AltaSourceRead> ReadAsync(RuntimeDatabaseTarget target, IReadOnlyList<string> cmrs,
-        Func<IReadOnlyList<AltaRegisterSnapshot>, IReadOnlyDictionary<Guid, HashSet<Guid>>> selectShipments,
         CancellationToken token);
 }
 
@@ -53,7 +52,6 @@ internal sealed class AltaSqlSource : IAltaSource
         """;
 
     public async Task<AltaSourceRead> ReadAsync(RuntimeDatabaseTarget target, IReadOnlyList<string> cmrs,
-        Func<IReadOnlyList<AltaRegisterSnapshot>, IReadOnlyDictionary<Guid, HashSet<Guid>>> selectShipments,
         CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -73,8 +71,10 @@ internal sealed class AltaSqlSource : IAltaSource
 
         var rows = await ReadRegistersAsync(transaction, cmrs, readToken);
         var registers = rows.Select(row => new AltaRegisterSnapshot(row.Cmr, row.Declarations, row.Parcels)).ToArray();
-        // Select submissions from the table snapshots before reading their DEC XML.
-        var details = await ReadDeclarationDetailsAsync(transaction, selectShipments(registers), readToken);
+        var ids = registers.SelectMany(register => register.Declarations.Values)
+            .Where(declaration => !string.IsNullOrWhiteSpace(declaration.Number))
+            .Select(declaration => declaration.Id).ToHashSet();
+        var details = await ReadDeclarationDetailsAsync(transaction, ids, readToken);
         await transaction.CommitAsync(readToken);
         return new AltaSourceRead(registers, details);
     }
@@ -112,10 +112,10 @@ internal sealed class AltaSqlSource : IAltaSource
     }
 
     private static async Task<Dictionary<Guid, AltaDeclarationDetails>> ReadDeclarationDetailsAsync(
-        SqlTransaction transaction, IReadOnlyDictionary<Guid, HashSet<Guid>> requestedShipments, CancellationToken token)
+        SqlTransaction transaction, IReadOnlySet<Guid> declarationIds, CancellationToken token)
     {
         var details = new Dictionary<Guid, AltaDeclarationDetails>();
-        if (requestedShipments.Count == 0)
+        if (declarationIds.Count == 0)
             return details;
 
         await using var command = CreateCommand(transaction, """
@@ -124,7 +124,7 @@ internal sealed class AltaSqlSource : IAltaSource
             JOIN dbo.Docs AS d ON d.GID = TRY_CONVERT(uniqueidentifier, k.[value])
             WHERE d.DOCTYP = 'ExpressCargoDeclaration';
             """);
-        command.Parameters.Add("@ids", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(requestedShipments.Keys);
+        command.Parameters.Add("@ids", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(declarationIds);
         await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
         while (await reader.ReadAsync(token))
         {
@@ -135,9 +135,9 @@ internal sealed class AltaSqlSource : IAltaSource
                 continue;
             }
 
-            // Parse each requested DEC once and retain shipment details for its requested IndPost DOCGIDs.
+            // Every numbered source DEC is parsed once, independently of IndPost references.
             await using var stream = reader.GetStream(1);
-            details.Add(id, await AltaDeclarationDocument.ReadAsync(stream, requestedShipments[id], token));
+            details.Add(id, await AltaDeclarationDocument.ReadAsync(stream, token));
         }
         return details;
     }

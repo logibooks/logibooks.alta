@@ -13,8 +13,8 @@ internal static class Program
     private const string Usage = """
         Logibooks.Alta.DevTool
           import --cmr <cmr> <archive.zip|parcel.xml>
-          declare --cmr <cmr> --dec <number> --procedure <code> [--parcel <number> ...]
-          redeclare --cmr <cmr> --dec <new number> --procedure <code> [--parcel <number> ...]
+          declare --cmr <cmr> --dec <number> --procedure <code> [--parcel <number> ...] [--decision-at <ISO timestamp with offset>]
+          redeclare --cmr <cmr> --dec <new number> --procedure <code> [--parcel <number> ...] [--decision-at <ISO timestamp with offset>]
           decide --cmr <cmr> --dec <number> --code <1..99> [--parcel <number>] [--weight-kg <kg>]
 
         Without --parcel, redeclare assigns every parcel in the CMR to the new DEC.
@@ -66,7 +66,7 @@ internal static class Program
         var parsed = command switch
         {
             "import" => CommandOptions.Parse(options, allowFile: true, "cmr"),
-            "declare" or "redeclare" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "procedure", "parcel"),
+            "declare" or "redeclare" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "procedure", "parcel", "decision-at"),
             "decide" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "code", "parcel", "weight-kg"),
             _ => throw new InvalidDataException(Usage)
         };
@@ -83,10 +83,12 @@ internal static class Program
         {
             var procedure = NativeValues.Procedure(parsed.One("procedure")!);
             var parcels = parsed.Many("parcel").Select(value => NativeValues.Required(value, "Parcel number", 30)).ToArray();
-            if (parcels.Distinct(StringComparer.OrdinalIgnoreCase).Count() != parcels.Length)
+            if (parcels.Distinct(StringComparer.Ordinal).Count() != parcels.Length)
                 throw new InvalidDataException("Specify each parcel only once.");
+            var decisionAt = parsed.One("decision-at", required: false) is { } timestamp
+                ? NativeValues.DecisionAt(timestamp) : (DateTimeOffset?)null;
             return DevelopmentStore.RunAsync(connection,
-                store => store.DeclareAsync(cmr, number, procedure, parcels, allowReassignment: command == "redeclare"));
+                store => store.DeclareAsync(cmr, number, procedure, parcels, allowReassignment: command == "redeclare", decisionAt));
         }
 
         var code = NativeValues.Code(parsed.One("code")!, "Decision code");
