@@ -112,10 +112,21 @@ Logibooks.Alta.Adapter.exe /Uninstall
 ```
 
 Install, rollback, and uninstall commands return a clear unsupported-platform error on Linux. Uninstall removes service registration but preserves ProgramData configuration.
-## XML membership and decision timestamps
+## XML polling and decision replay
 
-DevTool reads existing DEC membership from saved XML HouseWaybillDetails_PrDocumentNumber values, using trimmed ordinal parcel numbers within the CMR. Reuse, selection, and decide keep working after REESTRGID changes. New development declarations still write those references for compatibility. declare selects parcels absent from existing DEC XML; redeclare permits reassignment. Existing DEC XML remains immutable, including when decide updates IndPost decisions or weights.
+Runtime polling reads only ExpressCargoDeclarationList and Docs. XML HouseWaybillDetails_PrDocumentNumber defines membership; Design supplies a decision code (1..99, optionally followed by -description). Only new XML members or changes to decision code, timestamp or payments queue submissions. Goods and weight changes alone do not queue work, but due submissions carry their latest XML values. There is no IndPost weight fallback.
 
-Both declare and redeclare accept --decision-at '2026-12-09T14:30:00+03:00' to set every generated shipment's TaxBase_DecisionDate. Use distinct times to exercise same-day DEC precedence when Core supports it. The timestamp must include an offset or Z. Omitting it preserves the previous behavior. When reusing an existing DEC, a supplied timestamp must match its immutable XML values, including the offset; use a new DEC number for a different timestamp.
+DevTool import and declare/redeclare retain native IndPost records and saved XML membership checks. New declarations include imported gross weight with unit 166 and have no Design until decide. Declaration reuse preserves registration, procedure and member selection. An explicitly supplied declare/redeclare --decision-at must match the currently saved timestamps.
 
-The optional LOGIBOOKS_ALTA_DEVTOOL_SQL_TEST_CONNECTION test setting enables a DevTool regression against a marked development database. The test uses a unique CMR and rolls back all its writes.
+decide edits only the selected DEC XML, without reading or updating IndPost decisions or weights. It sets Design and TaxBase_DecisionDate for all members, or one --parcel. The default timestamp is the current time, captured once with the host's local offset (containers may use UTC). Supply --decision-at for repeatable replays and same-day precedence checks:
+
+```powershell
+dotnet run --project .\Logibooks.Alta.DevTool -- decide --cmr CMR-42 --dec 10000000/251126/0000042 --code 11 --decision-at '2026-12-10T11:30:00+03:00'
+dotnet run --project .\Logibooks.Alta.DevTool -- decide --cmr CMR-42 --dec 10000000/251126/0000042 --code 10 --parcel 00042 --weight-kg 2.50 --decision-at '2026-12-10T12:30:00+03:00'
+```
+
+--weight-kg still requires --parcel. Omitted weights and unselected members are preserved. Repeating an identical explicit code/time/weight performs no write. Existing development DECs can be replayed with decide to populate Design/time; supply a missing XML weight explicitly per parcel or redeclare to generate XML weights from the import. No reset or data migration is required.
+
+Writes require a marked development database. The writer updates only Docs.BLOB, DOCSIZE and MODDATE for the selected DEC; runtime credentials remain read-only. Re-run normal initialization to apply the updated grants to an existing development database.
+
+LOGIBOOKS_ALTA_DEVTOOL_SQL_TEST_CONNECTION enables the rollback-only DevTool regression. The XML polling SQL regression additionally uses LOGIBOOKS_ALTA_SQL_READER_TEST_CONNECTION and LOGIBOOKS_ALTA_SQL_ADMIN_TEST_CONNECTION for an isolated marked database. It commits unique fixtures so the independent runtime reader can see them and cleans them up afterward. It verifies restricted grants, default/explicit timestamps, standalone Windows-1251 XML edits, no-op modification time and no IndPost dependency.

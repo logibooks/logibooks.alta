@@ -13,7 +13,7 @@ namespace Logibooks.Alta.Database;
 
 internal sealed record AltaShipment(
     string? Number, DateTimeOffset? DecisionAt, IReadOnlyList<AltaPayment> Payments, decimal? WeightKg,
-    IReadOnlyList<AltaGoods> Goods);
+    IReadOnlyList<AltaGoods> Goods, int DecisionCode);
 
 internal readonly record struct AltaShipmentRead(AltaShipment? Shipment, string? Failure = null);
 
@@ -64,8 +64,14 @@ internal static class AltaDeclarationDocument
         {
             token.ThrowIfCancellationRequested();
             index++;
-            var number = Value(shipment, "HouseWaybillDetails_PrDocumentNumber");
+            var identifiers = Children(shipment, "HouseWaybillDetails_PrDocumentNumber").ToArray();
+            var number = identifiers.Length == 1 ? identifiers[0].Value.Trim() : null;
             numbers.Add(number);
+            if (identifiers.Length > 1)
+            {
+                failures.Add($"Invalid GoodsShipment_HouseShipment #{index}/HouseWaybillDetails_PrDocumentNumber (expected exactly one element)");
+                continue;
+            }
             if (string.IsNullOrEmpty(number))
             {
                 failures.Add($"Missing GoodsShipment_HouseShipment #{index}/HouseWaybillDetails_PrDocumentNumber");
@@ -89,6 +95,19 @@ internal static class AltaDeclarationDocument
 
     private static AltaShipmentRead ReadShipment(XElement shipment)
     {
+        var decisions = Children(shipment, "Design").ToArray();
+        if (decisions.Length == 0 || decisions.Length == 1 && string.IsNullOrWhiteSpace(decisions[0].Value))
+            return new(null, "Missing GoodsShipment_HouseShipment/Design");
+        if (decisions.Length != 1)
+            return new(null, "Invalid GoodsShipment_HouseShipment/Design (expected exactly one element)");
+        var design = decisions[0].Value.Trim();
+        var separator = design.IndexOf('-');
+        var codeText = (separator < 0 ? design : design[..separator]).Trim();
+        if (codeText.Length == 0 || !codeText.All(char.IsAsciiDigit) ||
+            !int.TryParse(codeText, NumberStyles.None, CultureInfo.InvariantCulture, out var decisionCode) ||
+            decisionCode is < 1 or > 99 || separator >= 0 && string.IsNullOrWhiteSpace(design[(separator + 1)..]))
+            return new(null, "Invalid GoodsShipment_HouseShipment/Design (expected an integer from 1 to 99, optionally followed by -description)");
+
         var payments = new List<AltaPayment>();
         var paymentIndex = 0;
         foreach (var payment in Children(shipment, "CustomsPaymentDetails"))
@@ -144,7 +163,7 @@ internal static class AltaDeclarationDocument
         return new(new AltaShipment(Value(shipment, "HouseWaybillDetails_PrDocumentNumber"), decisionAt,
             payments.OrderBy(payment => payment.Kind, StringComparer.Ordinal)
                 .ThenBy(payment => payment.Currency, StringComparer.Ordinal).ThenBy(payment => payment.Amount).ToArray(),
-            weightKg, goods));
+            weightKg, goods, decisionCode));
     }
 
     private static IReadOnlyList<AltaGoods>? ReadGoods(XElement shipment, out string? failure)

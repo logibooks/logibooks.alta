@@ -253,11 +253,13 @@ internal static class DevelopmentDatabase
             IF USER_ID(N'alta_dev_writer') IS NULL CREATE USER [alta_dev_writer] FOR LOGIN [alta_dev_writer];
             ELSE ALTER USER [alta_dev_writer] WITH LOGIN=[alta_dev_writer];
             GRANT SELECT ON dbo.Docs TO [logibooks];
-            GRANT SELECT ON dbo.IndPostList TO [logibooks];
+            REVOKE SELECT ON dbo.IndPostList FROM [logibooks];
             GRANT SELECT ON dbo.ExpressCargoDeclarationList TO [logibooks];
             GRANT SELECT, INSERT ON dbo.Docs TO [alta_dev_writer];
             GRANT SELECT, INSERT ON dbo.IndPostList TO [alta_dev_writer];
-            GRANT UPDATE ON dbo.IndPostList (REESTRGID, DECISION, ALLWEIGHT) TO [alta_dev_writer];
+            REVOKE UPDATE ON dbo.IndPostList (DECISION, ALLWEIGHT) FROM [alta_dev_writer];
+            GRANT UPDATE ON dbo.IndPostList (REESTRGID) TO [alta_dev_writer];
+            GRANT UPDATE ON dbo.Docs (BLOB, DOCSIZE, MODDATE) TO [alta_dev_writer];
             GRANT SELECT, INSERT ON dbo.ExpressCargoDeclarationList TO [alta_dev_writer];
             GRANT VIEW DEFINITION TO [alta_dev_writer];
             """);
@@ -270,7 +272,6 @@ internal static class DevelopmentDatabase
         await using var connection = await OpenDatabaseAsync(settings, database);
         const string read = """
             SELECT TOP (0) GID, BLOB, DOCTYP, DOCSIZE, REGNUM, CRDATE, MODDATE, STATUS, EDSTAT FROM dbo.Docs;
-            SELECT TOP (0) AVIANUM, DOCGID, Num, REESTRGID, DECISION, ALLWEIGHT FROM dbo.IndPostList;
             SELECT TOP (0) AviaNum, DOCGID, RegNum, CustomsModeCode FROM dbo.ExpressCargoDeclarationList;
             """;
         await ExecuteAsync(connection, read);
@@ -278,11 +279,15 @@ internal static class DevelopmentDatabase
         {
             await RequireMarkerAsync(connection);
             await ExecuteAsync(connection, """
+                SELECT TOP (0) AVIANUM, DOCGID, Num, REESTRGID, ALLWEIGHT FROM dbo.IndPostList;
                 IF HAS_PERMS_BY_NAME('dbo.Docs', 'OBJECT', 'INSERT') <> 1 OR
                    HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'INSERT') <> 1 OR
                    HAS_PERMS_BY_NAME('dbo.ExpressCargoDeclarationList', 'OBJECT', 'INSERT') <> 1 OR
-                   HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'UPDATE', 'DECISION', 'COLUMN') <> 1 OR
-                   HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'UPDATE', 'ALLWEIGHT', 'COLUMN') <> 1 OR
+                   HAS_PERMS_BY_NAME('dbo.Docs', 'OBJECT', 'UPDATE', 'BLOB', 'COLUMN') <> 1 OR
+                   HAS_PERMS_BY_NAME('dbo.Docs', 'OBJECT', 'UPDATE', 'DOCSIZE', 'COLUMN') <> 1 OR
+                   HAS_PERMS_BY_NAME('dbo.Docs', 'OBJECT', 'UPDATE', 'MODDATE', 'COLUMN') <> 1 OR
+                   HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'UPDATE', 'DECISION', 'COLUMN') <> 0 OR
+                   HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'UPDATE', 'ALLWEIGHT', 'COLUMN') <> 0 OR
                    HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'UPDATE', 'REESTRGID', 'COLUMN') <> 1
                     THROW 50002, 'The development writer grants are incomplete.', 1;
                 """);

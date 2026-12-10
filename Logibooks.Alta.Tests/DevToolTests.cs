@@ -15,6 +15,124 @@ namespace Logibooks.Alta.Tests;
 public sealed class DevToolTests
 {
     [Test]
+    public void DecideGroupsRepeatedXmlMembersWithoutBlockingUnrelatedSelection()
+    {
+        var xml = Encoding.UTF8.GetBytes("""
+            <AltaExpressCargoDeclaration>
+            <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>A</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>A</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>B</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            </AltaExpressCargoDeclaration>
+            """);
+        var time = NativeValues.DecisionAt("2026-12-10T12:00:00+03:00");
+        var selected = IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 11, "B", null, time);
+        Assert.That(selected.Updated, Is.EqualTo(1));
+        Assert.That(selected.Selected, Is.EqualTo(1));
+        var repeated = IndPostXml.ApplyDecision(selected.Xml, "CMR-42", "DEC-1", 10, "A", 2.5m, time);
+        Assert.That(repeated.Updated, Is.EqualTo(1));
+        Assert.That(repeated.Selected, Is.EqualTo(1));
+        var shipments = XDocument.Parse(Encoding.UTF8.GetString(repeated.Xml)).Root!.Elements().ToArray();
+        Assert.That(shipments.Take(2).All(s => s.Element("Design")!.Value == "10"), Is.True);
+        Assert.That(shipments.Last().Element("Design")!.Value, Is.EqualTo("11"));
+    }
+
+    [Test]
+    public void ScalarEditsPreserveCommentsAndProcessingInstructionsAndRepairRoundedWeight()
+    {
+        var xml = Encoding.UTF8.GetBytes("""
+            <AltaExpressCargoDeclaration><GoodsShipment_HouseShipment>
+            <HouseWaybillDetails_PrDocumentNumber>00042</HouseWaybillDetails_PrDocumentNumber>
+            <Design>9<!--keep--><?keep yes?></Design><TaxBase_DecisionDate>2026-12-09T08:30:00Z</TaxBase_DecisionDate>
+            <UnifiedGrossWeightQuantity_GoodsQuantity>1.00000000000000000000000000001</UnifiedGrossWeightQuantity_GoodsQuantity>
+            <UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>166</UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>
+            </GoodsShipment_HouseShipment></AltaExpressCargoDeclaration>
+            """);
+        var result = IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 10, null, 1m,
+            NativeValues.DecisionAt("2026-12-09T08:30:00Z"));
+        var shipment = XDocument.Parse(Encoding.UTF8.GetString(result.Xml)).Root!.Element("GoodsShipment_HouseShipment")!;
+        Assert.That(shipment.Element("Design")!.Value, Is.EqualTo("10"));
+        Assert.That(shipment.Element("Design")!.Nodes().OfType<XComment>().Single().Value, Is.EqualTo("keep"));
+        Assert.That(shipment.Element("Design")!.Nodes().OfType<XProcessingInstruction>().Single().Target, Is.EqualTo("keep"));
+        Assert.That(shipment.Element("UnifiedGrossWeightQuantity_GoodsQuantity")!.Value, Is.EqualTo("1"));
+        Assert.That(result.Updated, Is.EqualTo(1));
+    }
+
+    [TestCase("\u2003包裹42\u00a0", "包裹42")]
+    [TestCase("00000000000000000000000000000000000000000000000042", "00000000000000000000000000000000000000000000000042")]
+    public void DecideXmlParcelSelectorHasNoNativeColumnEncodingOrLengthLimit(string value, string expected) =>
+        Assert.That(NativeValues.XmlParcelNumber(value), Is.EqualTo(expected));
+
+    [Test]
+    public void ConflictingXmlIdentifiersCannotChangeUnselectedShipments()
+    {
+        var xml = Encoding.UTF8.GetBytes("""
+            <AltaExpressCargoDeclaration>
+            <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>A</HouseWaybillDetails_PrDocumentNumber><HouseWaybillDetails_PrDocumentNumber>B</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>B</HouseWaybillDetails_PrDocumentNumber></GoodsShipment_HouseShipment>
+            </AltaExpressCargoDeclaration>
+            """);
+        Assert.That(() => IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 10, "B", null,
+            NativeValues.DecisionAt("2026-12-10T12:00:00Z")), Throws.TypeOf<InvalidDataException>()
+            .With.Message.Contains("HouseWaybillDetails_PrDocumentNumber").And.Message.Contains("exactly one"));
+    }
+
+    [Test]
+    public void DecisionEditPreservesWholeLegacyDocumentAndOnlySelectedMember()
+    {
+        var source = """
+            <?xml version="1.0" encoding="windows-1251"?>
+            <?before keep?><!-- outside -->
+            <AltaExpressCargoDeclaration xmlns="urn:alta" custom="preserved">
+              <Unknown>Товар</Unknown>
+              <GoodsShipment_HouseShipment extra="yes"><HouseWaybillDetails_PrDocumentNumber>00042</HouseWaybillDetails_PrDocumentNumber><Unknown>unchanged</Unknown></GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>00043</HouseWaybillDetails_PrDocumentNumber><Design>90-other</Design><TaxBase_DecisionDate>2026-12-09T08:30:00Z</TaxBase_DecisionDate></GoodsShipment_HouseShipment>
+            </AltaExpressCargoDeclaration>
+            <!-- after --><?after keep?>
+            """;
+        var legacy = CodePagesEncodingProvider.Instance.GetEncoding(1251)!.GetBytes(source);
+        var time = NativeValues.DecisionAt("2026-12-10T11:30:00.123+03:00");
+        var changed = IndPostXml.ApplyDecision(legacy, "CMR-42", "DEC-1", 10, "00042", 2.5m, time);
+        Assert.That(changed.Updated, Is.EqualTo(1));
+        Assert.That(changed.Selected, Is.EqualTo(1));
+        using var stream = new MemoryStream(changed.Xml);
+        var document = XDocument.Load(stream, LoadOptions.PreserveWhitespace);
+        XNamespace ns = "urn:alta";
+        Assert.That(document.Declaration!.Encoding, Is.EqualTo("utf-8"));
+        Assert.That(document.Nodes().OfType<XComment>().Select(c => c.Value), Is.EqualTo(new[] { " outside ", " after " }));
+        Assert.That(document.Nodes().OfType<XProcessingInstruction>().Select(p => p.Target), Is.EqualTo(new[] { "before", "after" }));
+        Assert.That(document.Root!.Element(ns + "Unknown")!.Value, Is.EqualTo("Товар"));
+        var members = document.Root.Elements(ns + "GoodsShipment_HouseShipment").ToArray();
+        Assert.That(members[0].Element(ns + "Design")!.Value, Is.EqualTo("10"));
+        Assert.That(members[0].Element(ns + "TaxBase_DecisionDate")!.Value, Is.EqualTo(time.ToString("o")));
+        Assert.That(members[0].Element(ns + "UnifiedGrossWeightQuantity_GoodsQuantity")!.Value, Is.EqualTo("2.5"));
+        Assert.That(members[0].Element(ns + "UnifiedGrossWeightQuantity_MeasureUnitQualifierCode")!.Value, Is.EqualTo("166"));
+        Assert.That(members[0].Attribute("extra")!.Value, Is.EqualTo("yes"));
+        Assert.That(members[1].Element(ns + "Design")!.Value, Is.EqualTo("90-other"));
+        var again = IndPostXml.ApplyDecision(changed.Xml, "CMR-42", "DEC-1", 10, "00042", 2.500m, time);
+        Assert.That(again.Updated, Is.Zero);
+        Assert.That(again.Xml, Is.SameAs(changed.Xml));
+    }
+
+    [Test]
+    public void ExplicitNoOpPreservesDecisionLabelWeightAndOriginalBytes()
+    {
+        var xml = Encoding.UTF8.GetBytes("""
+            <AltaExpressCargoDeclaration><GoodsShipment_HouseShipment>
+            <HouseWaybillDetails_PrDocumentNumber>00042</HouseWaybillDetails_PrDocumentNumber>
+            <Design>10-release</Design><TaxBase_DecisionDate>2026-12-09T08:30:00Z</TaxBase_DecisionDate>
+            <UnifiedGrossWeightQuantity_GoodsQuantity>1.25</UnifiedGrossWeightQuantity_GoodsQuantity>
+            </GoodsShipment_HouseShipment></AltaExpressCargoDeclaration>
+            """);
+        var result = IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 10, null, null,
+            NativeValues.DecisionAt("2026-12-09T08:30:00Z"));
+        Assert.That(result.Updated, Is.Zero);
+        Assert.That(result.Xml, Is.SameAs(xml));
+        Assert.That(() => IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 10, "absent", null,
+            NativeValues.DecisionAt("2026-12-09T08:30:00Z")), Throws.TypeOf<InvalidDataException>()
+            .With.Message.Contains("HouseWaybillDetails_PrDocumentNumber").And.Message.Contains("absent"));
+    }
+
+    [Test]
     public void EmptySavedDeclarationCannotBeReused() =>
         Assert.That(() => IndPostXml.ReadDeclarationMembers(Encoding.UTF8.GetBytes("<AltaExpressCargoDeclaration/>"), "CMR-42", "DEC-1"),
             Throws.TypeOf<InvalidDataException>().With.Message.Contains("GoodsShipment_HouseShipment").And.Message.Contains("CMR-42").And.Message.Contains("DEC-1"));
@@ -41,7 +159,8 @@ public sealed class DevToolTests
         IndPostXml.ValidateDecisionAt(members, null, "CMR-42", "DEC-1");
         Assert.That(() => IndPostXml.ValidateDecisionAt(members, decisionAt.AddMinutes(1), "CMR-42", "DEC-1"),
             Throws.TypeOf<InvalidDataException>().With.Message.Contains("TaxBase_DecisionDate"));
-        using var stream = new MemoryStream(xml);
+        var decided = IndPostXml.ApplyDecision(xml, "CMR-42", "DEC-1", 10, null, null, decisionAt);
+        using var stream = new MemoryStream(decided.Xml);
         var parsed = await AltaDeclarationDocument.ReadAsync(stream, CancellationToken.None);
         Assert.That(parsed.Shipments.Values.SelectMany(matches => matches).All(shipment =>
             shipment.Shipment!.DecisionAt!.Value.EqualsExact(decisionAt)), Is.True);
@@ -68,7 +187,7 @@ public sealed class DevToolTests
         Assert.That(members.Keys, Is.EquivalentTo(new[] { "000Ab c", "000ab c" }));
         Assert.That(members.ContainsKey("Ab c"), Is.False);
         Assert.That(() => IndPostXml.ValidateDecisionAt(members, NativeValues.DecisionAt("2026-12-09T08:30:00Z"), "CMR-42", "DEC-1"),
-            Throws.TypeOf<InvalidDataException>().With.Message.Contains("immutable XML"));
+            Throws.TypeOf<InvalidDataException>().With.Message.Contains("saved XML"));
     }
 
     [Test]
@@ -99,14 +218,14 @@ public sealed class DevToolTests
         Assert.That(await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time), Does.Contain("reused"));
         Assert.That(async () => await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time.AddHours(1)),
             Throws.TypeOf<InvalidDataException>().With.Message.Contains("TaxBase_DecisionDate"));
-        Assert.That(await store.DecideAsync(cmr, dec, 11, null, null), Does.Contain("updated 1 of 1"));
+        Assert.That(await store.DecideAsync(cmr, dec, 11, null, null, time), Does.Contain("updated 1 of 1"));
         Assert.That(await store.DeclareAsync(cmr, laterDec, "40", [], false, time.AddHours(1)), Does.Contain("for 1 parcels"));
         Assert.That(async () => await store.DeclareAsync(cmr, laterDec + "x", "40", ["00042"], false),
             Throws.TypeOf<InvalidDataException>().With.Message.Contains("already linked"));
         var redeclared = "TEST" + Guid.NewGuid().ToString("N")[..20];
         Assert.That(await store.DeclareAsync(cmr, redeclared, "40", [], true, time.AddHours(2)), Does.Contain("for 2 parcels"));
         Assert.That(await store.DeclareAsync(cmr, dec, "40", ["00042"], false, time), Does.Contain("reused"));
-        Assert.That(await store.DecideAsync(cmr, dec, 10, "00042", 2.5m), Does.Contain("updated 1 of 1"));
+        Assert.That(await store.DecideAsync(cmr, dec, 10, "00042", 2.5m, time), Does.Contain("updated 1 of 1"));
         await using var saved = new SqlCommand("SELECT d.BLOB FROM dbo.Docs d JOIN dbo.ExpressCargoDeclarationList e ON e.DOCGID=d.GID WHERE e.RegNum=@dec;", connection, transaction);
         saved.Parameters.AddWithValue("@dec", dec);
         var xml = (byte[])(await saved.ExecuteScalarAsync())!;
@@ -143,8 +262,10 @@ public sealed class DevToolTests
         Assert.That(xml.Root!.Elements("GOODS").First().Element("DESCR")!.Value, Is.EqualTo("Товар\rШК"));
 
         var parcelId = Guid.NewGuid();
-        using var declaration = new MemoryStream(IndPostXml.BuildDeclaration("CMR-42", "10000000/251126/0000042", "40",
-            [(parcelId, parcel)]));
+        var generated = IndPostXml.BuildDeclaration("CMR-42", "10000000/251126/0000042", "40", [(parcelId, parcel)]);
+        var decided = IndPostXml.ApplyDecision(generated, "CMR-42", "10000000/251126/0000042", 10, null, null,
+            NativeValues.DecisionAt("2026-12-10T12:00:00+03:00"));
+        using var declaration = new MemoryStream(decided.Xml);
         var shipments = await AltaDeclarationDocument.ReadAsync(declaration,
             CancellationToken.None);
         var shipment = shipments.Shipments["00042"].Single().Shipment!;
@@ -152,7 +273,7 @@ public sealed class DevToolTests
         {
             Assert.That(parcel.WeightKg, Is.EqualTo(1.25m));
             Assert.That(shipment.Number, Is.EqualTo("00042"));
-            Assert.That(shipment.WeightKg, Is.Null);
+            Assert.That(shipment.WeightKg, Is.EqualTo(1.25m));
             Assert.That(shipment.Goods!.Select(goods => goods.Description), Is.EqualTo(new[] { "Товар\rШК", "Другой товар" }));
             Assert.That(shipment.Goods!.Select(goods => goods.Quantity),
                 Is.EqualTo(new[] { decimal.Parse(quantity, System.Globalization.CultureInfo.InvariantCulture), 1m }));
