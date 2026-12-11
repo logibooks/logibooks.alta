@@ -135,14 +135,22 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
             decisionAt ?? (clock ?? TimeProvider.System).GetLocalNow());
         if (changed.Updated == 0)
             return $"{cmr}: updated 0 of {changed.Selected} parcels for DEC {number}.";
+        await UpdateDeclarationXmlAsync(declaration.Id, declaration.Xml!, changed.Xml, cmr, number);
+        return $"{cmr}: updated {changed.Updated} of {changed.Selected} parcels for DEC {number}.";
+    }
+
+    internal async Task UpdateDeclarationXmlAsync(Guid id, byte[] original, byte[] edited, string cmr, string number)
+    {
         await using var update = Command("""
             UPDATE dbo.Docs SET BLOB=@xml, DOCSIZE=@size, MODDATE=GETDATE()
-            WHERE GID=@id AND DOCTYP='ExpressCargoDeclaration';
-            """, ("@size", changed.Xml.Length), ("@id", declaration.Id));
-        update.Parameters.Add("@xml", SqlDbType.VarBinary, -1).Value = changed.Xml;
+            WHERE GID=@id AND DOCTYP='ExpressCargoDeclaration'
+                AND DATALENGTH(BLOB)=DATALENGTH(@original)
+                AND CONVERT(varbinary(max), BLOB)=@original;
+            """, ("@size", edited.Length), ("@id", id));
+        update.Parameters.Add("@xml", SqlDbType.VarBinary, -1).Value = edited;
+        update.Parameters.Add("@original", SqlDbType.VarBinary, -1).Value = original;
         if (await update.ExecuteNonQueryAsync() != 1)
-            throw new InvalidDataException($"DEC {number} in CMR {cmr}: Docs record {declaration.Id} changed before its XML update.");
-        return $"{cmr}: updated {changed.Updated} of {changed.Selected} parcels for DEC {number}.";
+            throw new InvalidDataException($"DEC {number} in CMR {cmr}: Docs.BLOB record {id} changed since it was read; retry the command.");
     }
 
     private async Task<Dictionary<string, ParcelRow>> ReadParcelsAsync(string cmr, bool includeXml)

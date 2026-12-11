@@ -163,6 +163,49 @@ public sealed class XmlPollingSqlTests
             await using var modification = new SqlCommand("SELECT MODDATE FROM dbo.Docs WHERE GID=@id;", admin);
             modification.Parameters.AddWithValue("@id", id);
             Assert.That(await modification.ExecuteScalarAsync(), Is.EqualTo(new DateTime(2020, 1, 1)));
+
+            // A native writer commits after DevTool's read but before its persistence boundary.
+            var stale = await Blob(admin, id);
+            var native = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(stale).Replace("<Design>10</Design>", "<Design>90</Design>", StringComparison.Ordinal));
+            Assert.That(native.Length, Is.EqualTo(stale.Length));
+            Assert.That(native, Is.Not.EqualTo(stale));
+            await using (var nativeWrite = new SqlCommand("UPDATE dbo.Docs SET BLOB=@xml, DOCSIZE=@size, MODDATE='2021-01-01' WHERE GID=@id;", admin))
+            {
+                nativeWrite.Parameters.Add("@xml", SqlDbType.VarBinary, -1).Value = native;
+                nativeWrite.Parameters.AddWithValue("@size", native.Length);
+                nativeWrite.Parameters.AddWithValue("@id", id);
+                await nativeWrite.ExecuteNonQueryAsync();
+            }
+            var staleEdit = IndPostXml.ApplyDecision(stale, cmr, dec, 90, "ghost-no-IndPost", null,
+                NativeValues.DecisionAt("2026-12-10T14:30:00+03:00"));
+            await using (var transaction = (SqlTransaction)await writer.BeginTransactionAsync())
+            {
+                var store = new DevelopmentStore(writer, transaction);
+                Assert.That(async () => await store.UpdateDeclarationXmlAsync(id, stale, staleEdit.Xml, cmr, dec),
+                    Throws.TypeOf<InvalidDataException>().With.Message.Contains("Docs.BLOB").And.Message.Contains("retry"));
+                await transaction.RollbackAsync();
+            }
+            Assert.That(await Blob(admin, id), Is.EqualTo(native));
+            Assert.That(await modification.ExecuteScalarAsync(), Is.EqualTo(new DateTime(2021, 1, 1)));
+
+            // SQL binary equality ignores trailing zero padding; length is part of the guard.
+            byte[] padded = [.. stale, 0];
+            await using (var nativeWrite = new SqlCommand("UPDATE dbo.Docs SET BLOB=@xml, DOCSIZE=@size, MODDATE='2022-01-01' WHERE GID=@id;", admin))
+            {
+                nativeWrite.Parameters.Add("@xml", SqlDbType.VarBinary, -1).Value = padded;
+                nativeWrite.Parameters.AddWithValue("@size", padded.Length);
+                nativeWrite.Parameters.AddWithValue("@id", id);
+                await nativeWrite.ExecuteNonQueryAsync();
+            }
+            await using (var transaction = (SqlTransaction)await writer.BeginTransactionAsync())
+            {
+                var store = new DevelopmentStore(writer, transaction);
+                Assert.That(async () => await store.UpdateDeclarationXmlAsync(id, stale, staleEdit.Xml, cmr, dec),
+                    Throws.TypeOf<InvalidDataException>().With.Message.Contains("Docs.BLOB"));
+                await transaction.RollbackAsync();
+            }
+            Assert.That(await Blob(admin, id), Is.EqualTo(padded));
+            Assert.That(await modification.ExecuteScalarAsync(), Is.EqualTo(new DateTime(2022, 1, 1)));
         }
         finally
         {
