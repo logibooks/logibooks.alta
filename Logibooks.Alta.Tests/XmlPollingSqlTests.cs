@@ -64,6 +64,26 @@ public sealed class XmlPollingSqlTests
             Assert.That(rows.GetInt32(2), Is.Zero);
         }
 
+        // Revoking an object grant does not remove access inherited from the schema.
+        await using var findReader = new SqlCommand("SELECT USER_NAME();", reader);
+        var readerName = (string)(await findReader.ExecuteScalarAsync())!;
+        try
+        {
+            await using var inherited = new SqlCommand("DECLARE @sql nvarchar(max)=N'GRANT SELECT ON SCHEMA::dbo TO ' + QUOTENAME(@name); EXEC(@sql);", admin);
+            inherited.Parameters.AddWithValue("@name", readerName);
+            await inherited.ExecuteNonQueryAsync();
+            Assert.That(async () => await DevelopmentDatabase.CheckAccessAsync(new SqlConnectionStringBuilder(readerSettings),
+                writerOptions.InitialCatalog, writer: false), Throws.TypeOf<SqlException>()
+                .With.Property("Number").EqualTo(50005).And.Message.Contains("IndPostList"));
+        }
+        finally
+        {
+            await using var revoke = new SqlCommand("DECLARE @sql nvarchar(max)=N'REVOKE SELECT ON SCHEMA::dbo FROM ' + QUOTENAME(@name); EXEC(@sql);", admin);
+            revoke.Parameters.AddWithValue("@name", readerName);
+            await revoke.ExecuteNonQueryAsync();
+        }
+        await DevelopmentDatabase.CheckAccessAsync(new SqlConnectionStringBuilder(readerSettings), writerOptions.InitialCatalog, writer: false);
+
         var cmr = "XML" + Guid.NewGuid().ToString("N")[..12];
         var dec = "XML" + Guid.NewGuid().ToString("N")[..20];
         var xml = Encoding.UTF8.GetBytes($"""

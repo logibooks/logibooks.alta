@@ -267,7 +267,7 @@ internal static class DevelopmentDatabase
         await CheckAccessAsync(writer, databaseName, writer: true);
     }
 
-    private static async Task CheckAccessAsync(SqlConnectionStringBuilder settings, string database, bool writer)
+    internal static async Task CheckAccessAsync(SqlConnectionStringBuilder settings, string database, bool writer)
     {
         await using var connection = await OpenDatabaseAsync(settings, database);
         const string read = """
@@ -295,6 +295,8 @@ internal static class DevelopmentDatabase
         else
         {
             await ExecuteAsync(connection, """
+                IF COALESCE(HAS_PERMS_BY_NAME('dbo.IndPostList', 'OBJECT', 'SELECT'), 0) <> 0
+                    THROW 50005, 'The adapter login still has SELECT access to dbo.IndPostList; remove the inherited grant or role membership.', 1;
                 IF EXISTS (
                         SELECT 1
                         FROM (VALUES ('dbo.Docs'), ('dbo.IndPostList'), ('dbo.ExpressCargoDeclarationList')) AS objects(name)
