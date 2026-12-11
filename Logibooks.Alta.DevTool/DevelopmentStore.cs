@@ -8,14 +8,14 @@ using Microsoft.Data.SqlClient;
 
 namespace Logibooks.Alta.DevTool;
 
-internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction transaction)
+internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction transaction, TimeProvider? clock = null)
 {
     private const string IndPostType = "IndPost";
     private const string DeclarationType = "ExpressCargoDeclaration";
     private static readonly string SqlWhitespace = new(
         Enumerable.Range(char.MinValue, char.MaxValue + 1).Select(value => (char)value).Where(char.IsWhiteSpace).ToArray());
 
-    private sealed record ParcelRow(string Number, Guid Id, string? Decision, double? Weight,
+    private sealed record ParcelRow(string Number, Guid Id, double? Weight,
         byte[]? Xml);
 
     private sealed record DeclarationRow(Guid Id, string Cmr, string Number, string Procedure, byte[]? Xml);
@@ -122,41 +122,41 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
         return $"{cmr}: created DEC {number} for {selected.Length} parcels.";
     }
 
-    public async Task<string> DecideAsync(string cmr, string number, int code, string? parcelNumber, decimal? weight)
+    public async Task<string> DecideAsync(string cmr, string number, int code, string? parcelNumber, decimal? weight,
+        DateTimeOffset? decisionAt = null)
     {
         var declaration = await FindDeclarationAsync(number);
         if (declaration is null || declaration.Cmr != cmr || declaration.Number != number)
             throw new InvalidDataException($"DEC {number} was not found in {cmr}.");
 
-        var parcels = await ReadParcelsAsync(cmr, includeXml: false);
-        var membership = IndPostXml.ReadDeclarationMembers(declaration.Xml, cmr, number);
-        var selected = parcelNumber is null
-            ? membership.Keys.Select(member => FindParcel(parcels, cmr, member)).ToArray()
-            : [FindParcel(parcels, cmr, parcelNumber)];
-        if (selected.Length == 0 || selected.Any(parcel => !membership.ContainsKey(parcel.Number)))
-            throw new InvalidDataException($"The parcel selection does not match XML HouseWaybillDetails_PrDocumentNumber for DEC {number} in CMR {cmr}.");
+        if (weight.HasValue && parcelNumber is null)
+            throw new InvalidDataException("Select one --parcel when overriding its weight.");
+        var changed = IndPostXml.ApplyDecision(declaration.Xml, cmr, number, code, parcelNumber, weight,
+            decisionAt ?? (clock ?? TimeProvider.System).GetLocalNow());
+        if (changed.Updated == 0)
+            return $"{cmr}: updated 0 of {changed.Selected} parcels for DEC {number}.";
+        await UpdateDeclarationXmlAsync(declaration.Id, declaration.Xml!, changed.Xml, cmr, number);
+        return $"{cmr}: updated {changed.Updated} of {changed.Selected} parcels for DEC {number}.";
+    }
 
-        var decision = code.ToString(CultureInfo.InvariantCulture);
-        var weightKg = (double?)weight;
+    internal async Task UpdateDeclarationXmlAsync(Guid id, byte[] original, byte[] edited, string cmr, string number)
+    {
         await using var update = Command("""
-            UPDATE dbo.IndPostList SET DECISION=@decision, ALLWEIGHT=COALESCE(@weight, ALLWEIGHT) WHERE DOCGID=@id;
-            """, ("@decision", decision), ("@id", Guid.Empty));
-        update.Parameters.Add("@weight", SqlDbType.Float).Value = (object?)weightKg ?? DBNull.Value;
-        var changed = 0;
-        foreach (var parcel in selected)
-        {
-            if (decision == parcel.Decision && (!weightKg.HasValue || weightKg == parcel.Weight))
-                continue;
-            update.Parameters["@id"].Value = parcel.Id;
-            changed += await update.ExecuteNonQueryAsync();
-        }
-        return $"{cmr}: updated {changed} of {selected.Length} parcels for DEC {number}.";
+            UPDATE dbo.Docs SET BLOB=@xml, DOCSIZE=@size, MODDATE=GETDATE()
+            WHERE GID=@id AND DOCTYP='ExpressCargoDeclaration'
+                AND DATALENGTH(BLOB)=DATALENGTH(@original)
+                AND CONVERT(varbinary(max), BLOB)=@original;
+            """, ("@size", edited.Length), ("@id", id));
+        update.Parameters.Add("@xml", SqlDbType.VarBinary, -1).Value = edited;
+        update.Parameters.Add("@original", SqlDbType.VarBinary, -1).Value = original;
+        if (await update.ExecuteNonQueryAsync() != 1)
+            throw new InvalidDataException($"DEC {number} in CMR {cmr}: Docs.BLOB record {id} changed since it was read; retry the command.");
     }
 
     private async Task<Dictionary<string, ParcelRow>> ReadParcelsAsync(string cmr, bool includeXml)
     {
         await using var command = Command("""
-            SELECT p.Num, p.DOCGID, p.DECISION, p.ALLWEIGHT, p.AVIANUM,
+            SELECT p.Num, p.DOCGID, p.ALLWEIGHT, p.AVIANUM,
                 CASE WHEN @includeXml=1 THEN CONVERT(varbinary(max), d.BLOB) END
             FROM dbo.IndPostList AS p
             LEFT JOIN dbo.Docs AS d ON p.DOCGID=d.GID AND d.DOCTYP='IndPost'
@@ -167,14 +167,14 @@ internal sealed class DevelopmentStore(SqlConnection connection, SqlTransaction 
         var result = new Dictionary<string, ParcelRow>(StringComparer.Ordinal);
         while (await reader.ReadAsync())
         {
-            if (reader.GetString(4).Trim() != cmr)
+            if (reader.GetString(3).Trim() != cmr)
                 continue;
             if (reader.IsDBNull(0))
                 throw new InvalidDataException($"IndPost {reader.GetGuid(1)} in CMR {cmr} has a missing IndPostList.Num.");
             var number = reader.GetString(0).Trim();
             if (!result.TryAdd(number, new ParcelRow(number, reader.GetGuid(1),
-                    reader.IsDBNull(2) ? null : reader.GetString(2).Trim(), reader.IsDBNull(3) ? null : reader.GetDouble(3),
-                    reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5))))
+                    reader.IsDBNull(2) ? null : reader.GetDouble(2),
+                    reader.IsDBNull(4) ? null : reader.GetFieldValue<byte[]>(4))))
                 throw new InvalidDataException($"Parcel {number} is ambiguous in {cmr}.");
         }
         return result;

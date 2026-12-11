@@ -19,60 +19,76 @@ namespace Logibooks.Alta.Tests;
 [TestFixture]
 public sealed class MonitoringTests
 {
-    [Test]
-    public async Task RestoredAltaDatabaseResolvesGoodsForEveryRequestedShipment()
+    [TestCase("10", 10)]
+    [TestCase("10-выпуск товаров без уплаты таможенных платежей", 10)]
+    [TestCase("   90 - refused  ", 90)]
+    [TestCase("01", 1)]
+    public async Task DesignReadsCodeWithoutDependingOnItsDescription(string design, int expected)
     {
-        var path = Environment.GetEnvironmentVariable("LOGIBOOKS_ALTA_SQL_TEST_CONFIG");
-        var cmr = Environment.GetEnvironmentVariable("LOGIBOOKS_ALTA_SQL_TEST_CMR");
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(cmr))
-            Assert.Ignore("Set LOGIBOOKS_ALTA_SQL_TEST_CONFIG and LOGIBOOKS_ALTA_SQL_TEST_CMR for a restored SQL sample with complete declaration goods.");
+        var result = await Parse(Wrap(Parcel("0001", design)));
+        Assert.That(result.Shipments["0001"].Single().Shipment!.DecisionCode, Is.EqualTo(expected));
+    }
 
-        using var settings = JsonDocument.Parse(await File.ReadAllTextAsync(path!));
-        var database = settings.RootElement.GetProperty("Databases").GetProperty("Targets").EnumerateArray()
-            .First(target => target.GetProperty("Name").GetString() == "reestr_1");
-        var target = new RuntimeDatabaseTarget("reestr_1", database.GetProperty("ConnectionString").GetString()!);
-        var start = Stopwatch.StartNew();
-        var source = new AltaSqlSource();
-        var result = await source.ReadAsync(target, [cmr!], CancellationToken.None);
-        var snapshot = result.Registers.Single();
-        var goodsCounts = result.DeclarationDetails.Values.SelectMany(details => details.Shipments.Values)
-            .SelectMany(matches => matches).Select(shipment => shipment.Shipment?.Goods.Count ?? 0).ToArray();
-        TestContext.WriteLine($"Read {snapshot.Declarations.Count} DECs and {snapshot.Parcels.Count} IndPost rows in {start.Elapsed.TotalSeconds:F1}s.");
-        Assert.That(snapshot.Declarations, Is.Not.Empty);
-        Assert.That(snapshot.Parcels, Is.Not.Empty);
-        Assert.That(result.DeclarationDetails.Keys, Is.EquivalentTo(snapshot.Declarations.Values
-            .Where(declaration => !string.IsNullOrWhiteSpace(declaration.Number)).Select(declaration => declaration.Id)));
-        Assert.That(goodsCounts, Is.Not.Empty);
-        Assert.That(goodsCounts.All(count => count > 0), Is.True);
+    [TestCase(null, "Missing")]
+    [TestCase("", "Missing")]
+    [TestCase(" ", "Missing")]
+    [TestCase("-1", "Invalid")]
+    [TestCase("+10", "Invalid")]
+    [TestCase("0", "Invalid")]
+    [TestCase("100", "Invalid")]
+    [TestCase("10.0", "Invalid")]
+    [TestCase("10junk", "Invalid")]
+    [TestCase("10-", "Invalid")]
+    [TestCase("١٠", "Invalid")]
+    public async Task InvalidDesignIdentifiesTheField(string? design, string reason)
+    {
+        var result = await Parse(Wrap(Parcel("0001", design)));
+        Assert.That(result.Shipments["0001"].Single().Failure, Does.StartWith(reason).And.Contain("Design"));
     }
 
     [Test]
-    public async Task SelectsGoodsAcrossRegistersAndOnlyReportsChangesAfterTheInitialPass()
+    public async Task MultipleDesignElementsAreInvalidEvenIfTheyAgree()
+    {
+        var result = await Parse(Wrap(Parcel("0001", "10", "<Design>10</Design>")));
+        Assert.That(result.Shipments["0001"].Single().Failure, Does.Contain("exactly one"));
+    }
+
+    [Test]
+    public async Task InitialIdleAndDecisionTimePaymentChangesUseXmlOnly()
     {
         using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var unchanged = Parcel("0002");
-        var second = Parcel("0003");
-        monitor.Put(Snapshot("CMR-1", first, unchanged), Snapshot("CMR-2", second));
-
+        monitor.Put(Snapshot("CMR-1", Parcel("0001")));
         await monitor.PollAsync();
-        Assert.That(monitor.Source.Lookups.Single(), Is.EquivalentTo(new[] { "0001", "0002", "0003" }));
-        Assert.That(monitor.Submissions.Select(batch => batch.Assignments.Count), Is.EqualTo(new[] { 2, 1 }));
-
         await monitor.PollAsync();
-        Assert.That(monitor.Source.Lookups, Has.Count.EqualTo(2));
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-
-        monitor.Put(Snapshot("CMR-1", first with { Decision = "90" }, unchanged), Snapshot("CMR-2", second));
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "90")));
         await monitor.PollAsync();
-        var changed = monitor.Submissions.Last().Assignments.Single();
-        Assert.That(changed.ParcelNumber, Is.EqualTo("0001"));
-        Assert.That(changed.Decision.Code, Is.EqualTo(90));
-
-        var newDec = Parcel("0004", Guid.NewGuid());
-        monitor.Put(Snapshot("CMR-1", first with { Decision = "90" }, unchanged, newDec), Snapshot("CMR-2", second));
+        Assert.That(monitor.Submissions.Last().Assignments.Single().Decision.Code, Is.EqualTo(90));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "90", "<TaxBase_DecisionDate>2026-12-10T12:00:00+03:00</TaxBase_DecisionDate>")));
         await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo("0004"));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "90", "<TaxBase_DecisionDate>2026-12-10T12:00:00+03:00</TaxBase_DecisionDate>" + Payment("1010", "100.00"))));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(4));
+        Assert.That(monitor.Submissions.Last().Assignments.Single().Payments.Single().Amount, Is.EqualTo(100));
+        Assert.That(monitor.Source.XmlReads, Has.Count.EqualTo(5));
+    }
+
+    [Test]
+    public async Task NonTriggerEditsStayIdleAndLatestGoodsAndWeightAccompanyNextDecision()
+    {
+        using var monitor = new MonitoringFixture();
+        var payments = Payment("1010", "1.00") + Payment("2010", "2.0");
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "10-old", payments)));
+        await monitor.PollAsync();
+        var latest = Parcel("0001", "10-new", Payment("2010", "2.00") + Payment("1010", "1.0") + Weight("2.5"), "Changed goods");
+        monitor.Put(Snapshot("CMR-1", latest));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+        monitor.Put(Snapshot("CMR-1", latest.Replace("<Design>10-new", "<Design>11")));
+        await monitor.PollAsync();
+        var assignment = monitor.Submissions.Last().Assignments.Single();
+        Assert.That(assignment.Items.Single().Description, Is.EqualTo("Changed goods"));
+        Assert.That(assignment.WeightKg, Is.EqualTo(2.5m));
     }
 
     [TestCase(500)]
@@ -80,366 +96,242 @@ public sealed class MonitoringTests
     public async Task SubmitsAllParcelsFromOneDeclarationInOneRequest(int parcelCount)
     {
         using var monitor = new MonitoringFixture();
-        var parcels = Enumerable.Range(1, parcelCount)
-            .Select(index => Parcel(index.ToString("D4", CultureInfo.InvariantCulture))).ToArray();
-        parcels[199] = parcels[199] with { Decision = "70" };
-        parcels[200] = parcels[200] with { Decision = "90" };
-        monitor.Put(Snapshot("CMR-1", parcels));
-        var shipments = string.Concat(parcels.Select(parcel => ShipmentXml(parcel.Id, parcel.Number, ValidGoodsLine)));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
-
+        monitor.Put(Snapshot("CMR-1", Enumerable.Range(1, parcelCount).Select(n => Parcel(n.ToString("D5"))).ToArray()));
         await monitor.PollAsync();
-
-        var batch = monitor.Submissions.Single();
-        Assert.That(batch.Assignments.Select(item => item.ParcelNumber), Is.EqualTo(parcels.Select(parcel => parcel.Number)));
-        Assert.That(batch.Assignments[199].Decision.Code, Is.EqualTo(70));
-        Assert.That(batch.Assignments[200].Decision.Code, Is.EqualTo(90));
-        Assert.That(monitor.Source.XmlReads, Is.EqualTo(new[] { MainDec }));
-
+        Assert.That(monitor.Submissions.Single().Assignments, Has.Count.EqualTo(parcelCount));
         await monitor.PollAsync();
-
         Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
         Assert.That(monitor.Source.XmlReads, Is.EqualTo(new[] { MainDec, MainDec }));
     }
 
     [Test]
-    public async Task SubmitsEachDeclarationSeparatelyWhenTheyShareARegistrationNumber()
-    {
-        const string registrationNumber = "SHARED-DEC";
-        using var monitor = new MonitoringFixture();
-        var secondDec = Guid.NewGuid();
-        var laterDec = Guid.NewGuid();
-        var first = Parcel("0001");
-        var second = Parcel("0002", secondDec);
-        var later = Parcel("0003", laterDec);
-        foreach (var (id, parcel) in new[] { (MainDec, first), (secondDec, second), (laterDec, later) })
-        {
-            var shipment = ShipmentXml(parcel.Id, parcel.Number, ValidGoodsLine);
-            monitor.Source.DeclarationXml[id] = $"<AltaExpressCargoDeclaration>{shipment}</AltaExpressCargoDeclaration>";
-        }
-
-        monitor.Put(SharedRegistrationSnapshot(first, second));
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Source.XmlReads, Is.EquivalentTo(new[] { MainDec, secondDec }));
-        Assert.That(monitor.Submissions.Select(batch => batch.DecCode), Is.EqualTo(new[] { registrationNumber, registrationNumber }));
-        Assert.That(monitor.Submissions.Select(batch => batch.Assignments.Single().ParcelNumber),
-            Is.EquivalentTo(new[] { first.Number, second.Number }));
-
-        monitor.Put(SharedRegistrationSnapshot(first, second, later));
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Source.XmlReads.Skip(2), Is.EquivalentTo(new[] { MainDec, secondDec, laterDec }));
-        var laterBatch = monitor.Submissions.Skip(2).Single();
-        Assert.That(laterBatch.DecCode, Is.EqualTo(registrationNumber));
-        Assert.That(laterBatch.Assignments.Single().ParcelNumber, Is.EqualTo(later.Number));
-
-        AltaRegisterSnapshot SharedRegistrationSnapshot(params AltaParcel[] parcels)
-        {
-            var snapshot = Snapshot("CMR-1", parcels);
-            return snapshot with
-            {
-                Declarations = snapshot.Declarations.ToDictionary(pair => pair.Key,
-                    pair => pair.Value with { Number = registrationNumber })
-            };
-        }
-    }
-
-    [Test]
-    public async Task SameParcelNumberWithDifferentReferencesIsSubmittedForEachXmlDec()
+    public async Task NewMembersAndOverlappingDeclarationsKeepIndependentAcknowledgements()
     {
         using var monitor = new MonitoringFixture();
-        var secondDec = Guid.NewGuid();
-        monitor.Put(Snapshot("CMR-1", Parcel("0001"), Parcel("0001", secondDec)));
+        var second = Guid.NewGuid();
+        monitor.Put(new XmlSnapshot("CMR-1", [new(MainDec, "SAME", Wrap(Parcel("0001"))), new(second, "SAME", Wrap(Parcel("0001", "90")))]));
         await monitor.PollAsync();
         Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-        Assert.That(monitor.Submissions.All(batch => batch.Assignments.Single().ParcelNumber == "0001"), Is.True);
+        monitor.Put(new XmlSnapshot("CMR-1", [new(MainDec, "SAME", Wrap(Parcel("0001"), Parcel("0002"))), new(second, "SAME", Wrap(Parcel("0001", "90")))]));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo("0002"));
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(3));
     }
 
     [Test]
-    public async Task ExistingDecAndXmlChangesAloneDoNotQueueWork()
+    public async Task MembersMissingFromIndPostAreSubmittedAndOrdinalNumbersStayDistinct()
     {
         using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        var snapshot = Snapshot("CMR-1", parcel);
-        monitor.Put(snapshot);
+        monitor.Put(Snapshot("CMR-1", Parcel("  000Ab c "), Parcel("000ab c"), Parcel("00Ab c"), Parcel("000Abc")));
         await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Single().Assignments.Select(a => a.ParcelNumber),
+            Is.EquivalentTo(new[] { "000Ab c", "000ab c", "00Ab c", "000Abc" }));
+    }
 
-        var payments = new[] { new AltaPayment("customsFee", 12m, "RUB") };
-        monitor.Source.Payments = payments;
-        var editedDec = snapshot.Declarations[MainDec] with { Number = "edited" };
-        var editedSnapshot = snapshot with { Declarations = new Dictionary<Guid, AltaDeclaration> { [MainDec] = editedDec } };
-        monitor.Put(editedSnapshot);
+    [Test]
+    public async Task AmbiguousXmlIdentifiersNeverSelectAnArbitraryParcel()
+    {
+        using var monitor = new MonitoringFixture();
+        monitor.Put(Snapshot("CMR-1", Parcel("A", "10", "<HouseWaybillDetails_PrDocumentNumber>B</HouseWaybillDetails_PrDocumentNumber>"), Parcel("ready")));
         await monitor.PollAsync();
-        Assert.That(monitor.Source.Lookups, Has.Count.EqualTo(2));
+        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("ready"));
+        Assert.That(monitor.Logger.Entries.Single(e => e.Level == LogLevel.Warning).Message,
+            Does.Contain("#1/HouseWaybillDetails_PrDocumentNumber").And.Contain("exactly one"));
+        monitor.Put(Snapshot("CMR-1", Parcel("A"), Parcel("ready")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo("A"));
+    }
+
+    [Test]
+    public async Task InvalidParcelDoesNotBlockOthersAndRecoversOnItsRetry()
+    {
+        using var monitor = new MonitoringFixture();
+        monitor.Put(Snapshot("CMR-1", Parcel("bad", "invalid"), Parcel("ready")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("ready"));
+        Assert.That(monitor.Logger.Entries.Single(e => e.Level == LogLevel.Warning).Message,
+            Does.Contain("Design").And.Contain("bad").And.Contain(MainDec.ToString()).And.Contain("CMR-1"));
+        monitor.Put(Snapshot("CMR-1", Parcel("bad"), Parcel("ready")));
+        await monitor.PollAsync();
         Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-
-        monitor.Put(editedSnapshot with
-        {
-            Parcels = new Dictionary<Guid, AltaParcel> { [parcel.Id] = parcel with { WeightKg = 2m } }
-        });
-        await monitor.PollAsync();
-        var assignment = monitor.Submissions.Last().Assignments.Single();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-        Assert.That(monitor.Submissions.Last().DecCode, Is.EqualTo(editedDec.Number));
-        Assert.That(assignment.Payments, Is.EqualTo(payments));
-        Assert.That(assignment.WeightKg, Is.EqualTo(2m));
-    }
-
-    [Test]
-    public async Task ArrivalOfDecQueuesAnAlreadyKnownIndPostRow()
-    {
-        using var monitor = new MonitoringFixture();
-        var snapshot = Snapshot("CMR-1", Parcel("0001"));
-        monitor.Put(snapshot with { Declarations = new Dictionary<Guid, AltaDeclaration>() });
-        await monitor.PollAsync();
-        Assert.That(monitor.Source.Lookups, Is.Empty);
-        Assert.That(monitor.Submissions, Is.Empty);
-
-        monitor.Put(snapshot);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("0001"));
-    }
-
-    [TestCase(" LIST-DEC ", " DOC-DEC ", "LIST-DEC")]
-    [TestCase(null, " DOC-DEC ", "DOC-DEC")]
-    [TestCase("\t\u00a0", " DOC-DEC ", "DOC-DEC")]
-    [TestCase(null, " \t", null)]
-    public void DeclarationNumberUsesTheListRegistrationWithDocumentFallback(
-        string? listRegNum, string? documentRegNum, string? expected) =>
-        Assert.That(AltaSourceValues.ReadDeclarationNumber(listRegNum, documentRegNum), Is.EqualTo(expected));
-
-    [TestCase(null)]
-    [TestCase("")]
-    [TestCase(" \t")]
-    public async Task MissingDeclarationNumberWarnsOnceAndKeepsRetriesWithoutBlockingLaterDeclarations(string? number)
-    {
-        using var monitor = new MonitoringFixture();
-        var deferred = new[] { Parcel("0001"), Parcel("0002"), Parcel("0003") };
-        var laterDec = Guid.NewGuid();
-        var later = Parcel("0004", laterDec);
-        var snapshot = Snapshot("CMR-1", [.. deferred, later]);
-        var declarations = snapshot.Declarations.ToDictionary(pair => pair.Key, pair => pair.Value);
-        declarations[MainDec] = declarations[MainDec] with { Number = number };
-        snapshot = snapshot with { Declarations = declarations };
-        monitor.Put(snapshot);
-
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions.Single().DecCode, Is.EqualTo(laterDec.ToString("N")));
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(later.Number));
-        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
-        Assert.That(warning, Does.Contain("CMR-1").And.Contain($"DOCGID {MainDec}")
-            .And.Contain("Missing DEC number").And.Contain("ExpressCargoDeclarationList.RegNum and Docs.REGNUM")
-            .And.Contain("parcel count unknown"));
-
-        await monitor.PollAsync();
-        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(1));
-
         monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
         await monitor.PollAsync();
-        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(2));
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-
-        declarations[MainDec] = declarations[MainDec] with { Number = "RECOVERED-DEC" };
-        monitor.Put(snapshot);
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(2);
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-        Assert.That(monitor.Submissions.Last().DecCode, Is.EqualTo("RECOVERED-DEC"));
-        Assert.That(monitor.Submissions.Last().Assignments.Select(item => item.ParcelNumber),
-            Is.EqualTo(deferred.Select(parcel => parcel.Number)));
-        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(2));
+        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo("bad"));
     }
 
     [Test]
-    public async Task MissingDeclarationNumbersWarnSeparatelyWithoutXmlReadsOrInferredCounts()
+    public async Task MalformedAndMissingMembersSuspendRetriesWithoutStalePayloads()
     {
-        using var monitor = new MonitoringFixture();
-        var secondDec = Guid.NewGuid();
-        var snapshot = Snapshot("CMR-1", Parcel("0001"), Parcel("0002"), Parcel("0003", secondDec));
-        monitor.Put(snapshot with
-        {
-            Declarations = snapshot.Declarations.ToDictionary(pair => pair.Key, pair => pair.Value with { Number = null })
-        });
-
+        using var monitor = new MonitoringFixture { FailNextSubmission = true };
+        monitor.Put(Snapshot("CMR-1", Parcel("0001")));
         await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        var warnings = monitor.Logger.Entries.Where(entry => entry.Level == LogLevel.Warning).ToArray();
-        Assert.That(warnings, Has.Length.EqualTo(2));
-        Assert.That(warnings.Single(entry => entry.Message.Contains(MainDec.ToString())).Message,
-            Does.Contain("CMR-1").And.Contain("parcel count unknown"));
-        Assert.That(warnings.Single(entry => entry.Message.Contains(secondDec.ToString())).Message,
-            Does.Contain("CMR-1").And.Contain("parcel count unknown"));
-    }
-
-    [TestCase("DEC-1", null, "Missing customs procedure in ExpressCargoDeclarationList.CustomsModeCode")]
-    [TestCase("DEC-1", "invalid", "Invalid customs procedure in ExpressCargoDeclarationList.CustomsModeCode")]
-    public async Task InvalidDeclarationFieldsDeferTheAssignmentWithASpecificWarning(
-        string? number, string? procedure, string reason)
-    {
-        using var monitor = new MonitoringFixture();
-        var snapshot = Snapshot("CMR-1", Parcel("0001"));
-        monitor.Put(snapshot with
-        {
-            Declarations = new Dictionary<Guid, AltaDeclaration> { [MainDec] = new(MainDec, number, procedure) }
-        });
-
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
-        Assert.That(warning, Does.StartWith("Deferred Alta Alta / CMR-1 /")
-            .And.Contain(reason).And.Contain(MainDec.ToString()));
-    }
-
-    [TestCase(null, "Missing")]
-    [TestCase("0", "Invalid")]
-    public async Task DeferredSnapshotIdentifiesTheDecisionField(string? decision, string problem)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001") with { Decision = decision };
-        monitor.Put(Snapshot("CMR-1", parcel));
-
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        Assert.That(monitor.Logger.Entries.Any(entry => entry.Level == LogLevel.Warning &&
-            entry.Message.Contains($"{problem} customs decision code in IndPostList.DECISION for IndPost {parcel.Id}")), Is.True);
-    }
-
-    private const string ValidGoodsLine = """
-        <GoodsItemDetails>
-          <GoodsDescription>Goods</GoodsDescription>
-          <SupplementaryQuantity_GoodsQuantity>1</SupplementaryQuantity_GoodsQuantity>
-          <CAValueAmount><CurrencyQuantity>5.00</CurrencyQuantity></CAValueAmount>
-        </GoodsItemDetails>
-        """;
-
-    [TestCase(0, "", "Missing GoodsShipment_HouseShipment elements")]
-    [TestCase(1, "", "Missing GoodsShipment_HouseShipment/GoodsItemDetails")]
-    [TestCase(1, "<CustomsPaymentDetails><PaymentModeCode>1010</PaymentModeCode></CustomsPaymentDetails>",
-        "Missing CustomsPaymentDetails #1/PaymentAmount")]
-    [TestCase(2, ValidGoodsLine, "Multiple GoodsShipment_HouseShipment elements have the same HouseWaybillDetails_PrDocumentNumber and IndGid")]
-    public async Task DeferredShipmentWarningIdentifiesTheElement(int shipmentCount, string details, string reason)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        monitor.Put(Snapshot("CMR-1", parcel));
-        var shipment = ShipmentXml(parcel.Id, parcel.Number, details);
-        var shipments = string.Concat(Enumerable.Repeat(shipment, shipmentCount));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
-
-        await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
-        Assert.That(warning, Does.StartWith("Deferred Alta Alta / CMR-1 /")
-            .And.Contain(reason).And.Contain(MainDec.ToString()));
-    }
-
-    [TestCase(null, "Missing GoodsShipment_HouseShipment #1/HouseWaybillDetails_PrDocumentNumber")]
-    [TestCase(" ", "Missing GoodsShipment_HouseShipment #1/HouseWaybillDetails_PrDocumentNumber")]
-    [TestCase("0001.", "has no matching IndPostList.Num")]
-    public async Task MissingOrUnmatchedXmlNumbersDeferAndRecoverWithoutGuidMembership(string? waybillNumber, string reason)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        monitor.Put(Snapshot("CMR-1", parcel));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(parcel.Id, waybillNumber, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Is.Empty);
-        Assert.That(monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message,
-            Does.Contain(reason).And.Contain("CMR-1").And.Contain(MainDec.ToString()));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(Guid.NewGuid(), parcel.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Is.Empty, "Discovery retry must honor its backoff");
+        monitor.Source.DeclarationXml[MainDec] = "<AltaExpressCargoDeclaration>";
         monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
         await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("0001"));
-    }
-
-    [TestCase("2026-11-18T23:40:00Z", "2026-11-19T02:40:00+03:00", null)]
-    [TestCase("2026-11-19T02:40:00+03:00", "2026-11-18T23:40:00Z", null)]
-    [TestCase("2026-11-18T08:30:00Z", "2026-11-18T11:30:00+03:00", "2026-11-18T08:30:00Z")]
-    [TestCase("2026-11-18T08:30:00Z", null, null)]
-    [TestCase(null, "2026-11-18T08:30:00Z", null)]
-    public async Task SendsDecisionTimeOnlyWhenLinkedShipmentsAgreeOnTheWrittenDay(
-        string? firstDate, string? secondDate, string? expectedDate)
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001") with { Id = Guid.Parse("00000000-0000-0000-0000-000000000001") };
-        var second = Parcel(first.Number) with { Id = Guid.Parse("00000000-0000-0000-0000-000000000002") };
-        monitor.Put(Snapshot("CMR-1", first, second));
-        var shipments = DecisionShipmentXml(first, firstDate) + DecisionShipmentXml(second, secondDate);
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
-
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+        monitor.Source.DeclarationXml[MainDec] = Wrap(Parcel("another"));
         await monitor.PollAsync();
-
-        var decisionAt = monitor.Submissions.Single().Assignments.Single().Decision.DecisionAt;
-        var expected = expectedDate is null
-            ? (DateTimeOffset?)null
-            : DateTimeOffset.Parse(expectedDate, CultureInfo.InvariantCulture);
-        Assert.That(decisionAt, Is.EqualTo(expected));
-        Assert.That(decisionAt?.Offset, Is.EqualTo(expected?.Offset));
+        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo("another"));
+        monitor.Source.DeclarationXml[MainDec] = Wrap(Parcel("0001", "10", Weight("3"), "Newest"));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Last().Assignments.Single().Items.Single().Description, Is.EqualTo("Newest"));
+        await monitor.PollAsync();
+        monitor.Source.DeclarationXml[MainDec] = Wrap(Parcel("another"));
+        await monitor.PollAsync();
+        monitor.Source.DeclarationXml[MainDec] = Wrap(Parcel("0001", "10", "", "Goods alone"));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(3));
     }
 
     [Test]
-    public async Task DefersAssignmentWhenLinkedShipmentsDisagreeOnTheDecisionInstant()
+    public async Task UnknownOutcomeThenReversionSendsTheLatestValue()
     {
         using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel(first.Number);
-        monitor.Put(Snapshot("CMR-1", first, second));
-        var shipments = DecisionShipmentXml(first, "2026-11-18T08:30:00Z") +
-            DecisionShipmentXml(second, "2026-11-18T08:31:00Z");
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{shipments}</AltaExpressCargoDeclaration>";
-
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "10")));
         await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
-        Assert.That(warning, Does.Contain("TaxBase_DecisionDate").And.Contain(MainDec.ToString()));
+        monitor.FailNextSubmission = true;
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "90")));
+        await monitor.PollAsync();
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "10")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Select(b => b.Assignments.Single().Decision.Code), Is.EqualTo(new[] { 10, 90, 10 }));
     }
 
-    private static string DecisionShipmentXml(AltaParcel parcel, string? decisionDate)
-    {
-        var date = decisionDate is null ? "" : $"<TaxBase_DecisionDate>{decisionDate}</TaxBase_DecisionDate>";
-        return ShipmentXml(parcel.Id, parcel.Number, date + ValidGoodsLine);
-    }
-
-    private static string ShipmentXml(Guid parcelId, string? waybillNumber, string details)
-    {
-        var numberElement = waybillNumber is null
-            ? ""
-            : $"<HouseWaybillDetails_PrDocumentNumber>{waybillNumber}</HouseWaybillDetails_PrDocumentNumber>";
-        return $"""
-            <GoodsShipment_HouseShipment>
-              <IndGid>{parcelId}</IndGid>
-              {numberElement}
-              {details}
-            </GoodsShipment_HouseShipment>
-            """;
-    }
-
-    [TestCase("<AltaExpressCargoDeclaration>", "Could not parse DEC XML in Docs.BLOB")]
-    [TestCase("<AltaIndPost/>", "must have an AltaExpressCargoDeclaration root element")]
-    public async Task DeferredDocumentWarningIdentifiesTheXmlFailure(string xml, string reason)
+    [Test]
+    public async Task FailedSqlReadDoesNotAdvanceTheXmlBaseline()
     {
         using var monitor = new MonitoringFixture();
         monitor.Put(Snapshot("CMR-1", Parcel("0001")));
-        monitor.Source.DeclarationXml[MainDec] = xml;
-
         await monitor.PollAsync();
-
-        Assert.That(monitor.Submissions, Is.Empty);
-        var warning = monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message;
-        Assert.That(warning, Does.StartWith("Deferred Alta Alta / CMR-1 /")
-            .And.Contain(reason).And.Contain(MainDec.ToString()));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "90")));
+        monitor.Source.FailRead = true;
+        await monitor.PollAsync();
+        monitor.Source.FailRead = false;
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Select(b => b.Assignments.Single().Decision.Code), Is.EqualTo(new[] { 10, 90 }));
     }
 
+    [Test]
+    public async Task CoreItemErrorsAreHandledUntilAnEligibleXmlChange()
+    {
+        using var monitor = new MonitoringFixture { RejectNumber = "0001" };
+        monitor.Put(Snapshot("CMR-1", Parcel("0001")));
+        await monitor.PollAsync();
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "11")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
+    }
+
+    [Test]
+    public async Task DuplicateTimestampProjectionIsStableWhenShipmentsAreReordered()
+    {
+        using var monitor = new MonitoringFixture();
+        var first = Parcel("0001", "10", "<TaxBase_DecisionDate>2026-12-10T08:30:00Z</TaxBase_DecisionDate>");
+        var second = Parcel("0001", "10", "<TaxBase_DecisionDate>2026-12-10T11:30:00+03:00</TaxBase_DecisionDate>");
+        monitor.Put(Snapshot("CMR-1", first, second));
+        await monitor.PollAsync();
+        monitor.Put(Snapshot("CMR-1", second, first));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+        Assert.That(monitor.Submissions.Single().Assignments.Single().Decision.DecisionAt!.Value.Offset, Is.EqualTo(TimeSpan.Zero));
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "10", "<TaxBase_DecisionDate>2026-12-10T23:30:00Z</TaxBase_DecisionDate>")));
+        await monitor.PollAsync();
+        monitor.Put(Snapshot("CMR-1", Parcel("0001", "10", "<TaxBase_DecisionDate>2026-12-11T02:30:00+03:00</TaxBase_DecisionDate>")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(3), "Written offsets and dates must be compared exactly.");
+    }
+
+    [TestCase("2026-12-10T08:30:00Z", null)]
+    [TestCase("2026-12-10T23:40:00Z", "2026-12-11T02:40:00+03:00")]
+    public async Task DuplicateMissingTimesOrDifferentWrittenDaysOmitTheTimestamp(string firstTime, string? secondTime)
+    {
+        using var monitor = new MonitoringFixture();
+        var first = Parcel("0001", "10", $"<TaxBase_DecisionDate>{firstTime}</TaxBase_DecisionDate>");
+        var second = Parcel("0001", "10", secondTime is null ? "" : $"<TaxBase_DecisionDate>{secondTime}</TaxBase_DecisionDate>");
+        monitor.Put(Snapshot("CMR-1", first, second));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Single().Assignments.Single().Decision.DecisionAt, Is.Null);
+        monitor.Put(Snapshot("CMR-1", second, first));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
+    }
+
+    [TestCase("90", "", "Design")]
+    [TestCase("10", "<TaxBase_DecisionDate>2026-12-10T10:00:00Z</TaxBase_DecisionDate>", "TaxBase_DecisionDate")]
+    [TestCase("10", "<CustomsPaymentDetails><PaymentModeCode>1010</PaymentModeCode><PaymentAmount>1</PaymentAmount><PaymentCurrencyCode>643</PaymentCurrencyCode></CustomsPaymentDetails>", "CustomsPaymentDetails")]
+    public async Task ConflictingDuplicateShipmentsDeferOnlyTheirParcel(string code, string extra, string field)
+    {
+        using var monitor = new MonitoringFixture();
+        monitor.Put(Snapshot("CMR-1",
+            Parcel("conflict", "10", "<TaxBase_DecisionDate>2026-12-10T09:00:00Z</TaxBase_DecisionDate>"),
+            Parcel("conflict", code, extra), Parcel("ready")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("ready"));
+        Assert.That(monitor.Logger.Entries.Any(e => e.Message.Contains(field)), Is.True);
+    }
+
+    [Test]
+    public async Task MissingNumbersAndUnnumberedDeclarationsHaveSpecificDiagnostics()
+    {
+        using var monitor = new MonitoringFixture();
+        var unknown = Guid.NewGuid();
+        monitor.Put(new XmlSnapshot("CMR-1", [new(unknown, null, Wrap(Parcel("unknown"))), new(MainDec, "DEC-1", Wrap(Parcel(" "), Parcel("ready")))]));
+        await monitor.PollAsync();
+        Assert.That(monitor.Source.XmlReads, Is.EqualTo(new[] { MainDec }));
+        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("ready"));
+        Assert.That(monitor.Logger.Entries.Any(e => e.Message.Contains("parcel count unknown") && e.Message.Contains(unknown.ToString())), Is.True);
+        Assert.That(monitor.Logger.Entries.Any(e => e.Message.Contains("HouseWaybillDetails_PrDocumentNumber")), Is.True);
+        await monitor.PollAsync();
+        Assert.That(monitor.Logger.Entries.Count(e => e.Level == LogLevel.Warning), Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task CmrScopeAndDecRetirementKeepIndependentState()
+    {
+        using var monitor = new MonitoringFixture();
+        var second = Guid.NewGuid();
+        monitor.Put(Snapshot("CMR-1", Parcel("same")), new XmlSnapshot("CMR-2", [new(second, "DEC-2", Wrap(Parcel("same", "90")))]));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions.Single(b => b.CmrNumber == "CMR-1").Assignments.Single().Decision.Code, Is.EqualTo(10));
+        Assert.That(monitor.Submissions.Single(b => b.CmrNumber == "CMR-2").Assignments.Single().Decision.Code, Is.EqualTo(90));
+        monitor.Put(new XmlSnapshot("CMR-1", []));
+        await monitor.PollAsync();
+        monitor.Put(Snapshot("CMR-1", Parcel("same")));
+        await monitor.PollAsync();
+        Assert.That(monitor.Submissions, Has.Count.EqualTo(3));
+    }
+
+    [TestCase(" LIST ", " DOC ", "LIST")]
+    [TestCase(null, " DOC ", "DOC")]
+    [TestCase(" ", "	", null)]
+    public void DeclarationNumberPreservesListThenDocumentFallback(string? list, string? document, string? expected) =>
+        Assert.That(AltaSourceValues.ReadDeclarationNumber(list, document), Is.EqualTo(expected));
+
+    private const string ValidGoodsLine = """
+        <GoodsItemDetails><GoodsDescription>Goods</GoodsDescription>
+        <SupplementaryQuantity_GoodsQuantity>1</SupplementaryQuantity_GoodsQuantity>
+        <CAValueAmount><CurrencyQuantity>0</CurrencyQuantity></CAValueAmount></GoodsItemDetails>
+        """;
+
+    private static readonly Guid MainDec = Guid.NewGuid();
+    private sealed record XmlDeclaration(Guid Id, string? Number, string Xml, string? Procedure = "40");
+    private sealed record XmlSnapshot(string Cmr, XmlDeclaration[] Declarations);
+    private static XmlSnapshot Snapshot(string cmr, params string[] shipments) => new(cmr, [new(MainDec, "DEC-1", Wrap(shipments))]);
+    private static string Wrap(params string[] shipments) => "<AltaExpressCargoDeclaration>" + string.Concat(shipments) + "</AltaExpressCargoDeclaration>";
+    private static string Parcel(string number, string? design = "10", string extra = "", string description = "Original goods") =>
+        "<GoodsShipment_HouseShipment><HouseWaybillDetails_PrDocumentNumber>" + System.Security.SecurityElement.Escape(number) +
+        "</HouseWaybillDetails_PrDocumentNumber>" + (design is null ? "" : "<Design>" + System.Security.SecurityElement.Escape(design) + "</Design>") +
+        extra + ValidGoodsLine.Replace(">Goods<", ">" + System.Security.SecurityElement.Escape(description) + "<", StringComparison.Ordinal) +
+        "</GoodsShipment_HouseShipment>";
+    private static string Payment(string mode, string amount) => $"<CustomsPaymentDetails><PaymentModeCode>{mode}</PaymentModeCode><PaymentCurrencyCode>643</PaymentCurrencyCode><PaymentAmount>{amount}</PaymentAmount></CustomsPaymentDetails>";
+    private static string Weight(string amount) => $"<UnifiedGrossWeightQuantity_GoodsQuantity>{amount}</UnifiedGrossWeightQuantity_GoodsQuantity><UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>166</UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>";
+    private static async Task<AltaDeclarationDetails> Parse(string xml)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(xml));
+        return await AltaDeclarationDocument.ReadAsync(stream, CancellationToken.None);
+    }
     [Test]
     public async Task FailedWorklistRetainsBaselineAndReentryReplaysIt()
     {
@@ -503,48 +395,6 @@ public sealed class MonitoringTests
     }
 
     [Test]
-    public async Task RetriesReadCurrentGoodsAndKeepPerNumberAcknowledgements()
-    {
-        using var monitor = new MonitoringFixture { RejectNumber = "0002" };
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        var third = Parcel("0003");
-        monitor.Put(Snapshot("CMR-1", first, second, third));
-        monitor.Source.Missing = "0003";
-
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Select(item => item.ParcelNumber),
-            Is.EqualTo(new[] { "0001", "0002" }));
-
-        monitor.Source.Missing = null;
-        monitor.Source.Description = "Updated goods";
-        monitor.Clock.UtcNow += TimeSpan.FromHours(2);
-        await monitor.PollAsync();
-        var retried = monitor.Submissions.Last().Assignments.Single();
-        Assert.That(retried.ParcelNumber, Is.EqualTo("0003"));
-        Assert.That(retried.Items.Select(item => item.Description), Is.EqualTo(new[] { "Updated goods" }));
-        Assert.That(monitor.Source.Lookups.Last(), Is.EquivalentTo(new[] { "0001", "0002", "0003" }));
-    }
-
-    [Test]
-    public async Task ConflictingGoodsForOneParcelNumberStayPending()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0001");
-        monitor.Put(Snapshot("CMR-1", first, second));
-        monitor.Source.ParcelDescriptions[second.Id] = "Different goods";
-
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Is.Empty);
-
-        monitor.Source.ParcelDescriptions.Clear();
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().Items, Has.Count.EqualTo(1));
-    }
-
-    [Test]
     public async Task AStaleDispatchDoesNotAcknowledgeWorkInTheNewTarget()
     {
         using var monitor = new MonitoringFixture();
@@ -572,20 +422,6 @@ public sealed class MonitoringTests
 
         await monitor.PollAsync();
 
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("0001"));
-    }
-
-    [Test]
-    public async Task DuplicateNumberRowsMustAgreeOnDecisionRegardlessOfReferences()
-    {
-        using var monitor = new MonitoringFixture();
-        var confirmed = Parcel("0001");
-        var duplicate = new AltaParcel(Guid.NewGuid(), "0001", "invalid reference", null, null);
-        monitor.Put(Snapshot("CMR-1", confirmed, duplicate));
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Is.Empty);
-        monitor.Put(Snapshot("CMR-1", confirmed, duplicate with { DeclarationReference = null, Decision = "10" }));
-        await monitor.PollAsync();
         Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("0001"));
     }
 
@@ -701,7 +537,7 @@ public sealed class MonitoringTests
             <?xml version="1.0" encoding="windows-1251"?>
             <AltaExpressCargoDeclaration>
               <GoodsShipment_TotalPaymentAmountDetails_Amount>200.00</GoodsShipment_TotalPaymentAmountDetails_Amount>
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{linkedGid}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0001</HouseWaybillDetails_PrDocumentNumber>
                 <TaxBase_DecisionDate>2026-04-16T12:37:45+03:00</TaxBase_DecisionDate>
@@ -710,7 +546,7 @@ public sealed class MonitoringTests
                 <UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>166</UnifiedGrossWeightQuantity_MeasureUnitQualifierCode>
                 {ValidGoodsLine}
               </GoodsShipment_HouseShipment>
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{other:D}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0002</HouseWaybillDetails_PrDocumentNumber>
                 <CustomsPaymentDetails><PaymentModeCode>unknown</PaymentModeCode><PaymentCurrencyCode>643</PaymentCurrencyCode><PaymentAmount>100.00</PaymentAmount></CustomsPaymentDetails>
@@ -729,7 +565,7 @@ public sealed class MonitoringTests
     }
 
     [Test]
-    public async Task DeclarationXmlReturnsEveryGoodsLineForTheSelectedIndPostRowsInOrder()
+    public async Task DeclarationXmlReturnsEveryGoodsLineInOrder()
     {
         var id = Guid.NewGuid();
         var second = Guid.NewGuid();
@@ -754,17 +590,17 @@ public sealed class MonitoringTests
             """)));
         var xml = $"""
             <AltaExpressCargoDeclaration xmlns="urn:alta">
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{id:B}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0001</HouseWaybillDetails_PrDocumentNumber>
                 {lines}
               </GoodsShipment_HouseShipment>
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{other:B}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0001</HouseWaybillDetails_PrDocumentNumber>
                 {lines}
               </GoodsShipment_HouseShipment>
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{second:B}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0002</HouseWaybillDetails_PrDocumentNumber>
                 <GoodsItemDetails>
@@ -791,7 +627,7 @@ public sealed class MonitoringTests
         var id = Guid.NewGuid();
         var xml = $"""
             <AltaExpressCargoDeclaration>
-              <GoodsShipment_HouseShipment>
+              <GoodsShipment_HouseShipment><Design>10</Design>
                 <IndGid>{id:B}</IndGid>
                 <HouseWaybillDetails_PrDocumentNumber>0001</HouseWaybillDetails_PrDocumentNumber>
                 <GoodsItemDetails>
@@ -814,268 +650,6 @@ public sealed class MonitoringTests
         Assert.That(result.Shipments["0001"].First().Failure, Does.StartWith(reason));
     }
 
-    private static readonly Guid MainDec = Guid.NewGuid();
-
-    [TestCase(true)]
-    [TestCase(false)]
-    public async Task DiscoveryPreservesIndividualUnresolvedShipmentsAcrossRepeatedOrEmptyReads(bool emptyRead)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        monitor.Put(Snapshot("CMR-1", parcel));
-        var unknown = ShipmentXml(Guid.NewGuid(), "unmatched", ValidGoodsLine);
-        var secondId = Guid.NewGuid();
-        var secondUnknown = ShipmentXml(secondId, "unmatched", ValidGoodsLine);
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{unknown}{secondUnknown}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        if (emptyRead)
-            monitor.Source.DeclarationXml[MainDec] = "<AltaExpressCargoDeclaration/>";
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{unknown}{ShipmentXml(secondId, parcel.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(2);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(parcel.Number));
-    }
-
-    [Test]
-    public async Task DiscoveryRecoveryResetsBackoffForLaterIndependentFailures()
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        monitor.Put(Snapshot("CMR-1", parcel));
-        var invalid = $"<AltaExpressCargoDeclaration>{ShipmentXml(parcel.Id, "unmatched", ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Source.DeclarationXml[MainDec] = invalid;
-        for (var attempt = 0; attempt < 8; attempt++)
-        {
-            await monitor.PollAsync();
-            monitor.Clock.UtcNow += TimeSpan.FromHours(1);
-        }
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(parcel.Id, parcel.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = invalid;
-        await monitor.PollAsync();
-        var warnings = monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning);
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Logger.Entries.Count(entry => entry.Level == LogLevel.Warning), Is.EqualTo(warnings + 1));
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-    }
-
-    [TestCase(true)]
-    [TestCase(false)]
-    public async Task DiscoveryRetryDoesNotTransferToAnInsertedOrRetiredXmlShipment(bool removeUnresolved)
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        monitor.Put(Snapshot("CMR-1", first, second));
-        var valid = ShipmentXml(first.Id, first.Number, ValidGoodsLine);
-        var unresolved = ShipmentXml(Guid.NewGuid(), "unmatched", ValidGoodsLine);
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{valid}{unresolved}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        var addition = ShipmentXml(second.Id, second.Number, ValidGoodsLine);
-        monitor.Source.DeclarationXml[MainDec] = removeUnresolved
-            ? $"<AltaExpressCargoDeclaration>{valid}</AltaExpressCargoDeclaration>"
-            : $"<AltaExpressCargoDeclaration>{valid}{addition}{unresolved}</AltaExpressCargoDeclaration>";
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        if (removeUnresolved)
-        {
-            monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{valid}{addition}</AltaExpressCargoDeclaration>";
-            monitor.Clock.UtcNow += TimeSpan.FromMinutes(2);
-            await monitor.PollAsync();
-        }
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(first.Number));
-    }
-
-    [Test]
-    public async Task DiscoveryRetryDoesNotQueueUnrelatedXmlOnlyMembers()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        monitor.Put(Snapshot("CMR-1", first, second));
-        var unresolved = ShipmentXml(Guid.NewGuid(), "unmatched", ValidGoodsLine);
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}{unresolved}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}{unresolved}{ShipmentXml(second.Id, second.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(first.Number));
-    }
-
-    [Test]
-    public async Task ChangedRowSurvivesIncompleteXmlMembershipUntilDueRecovery()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        monitor.Put(Snapshot("CMR-1", first));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        monitor.Put(Snapshot("CMR-1", first, second));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}{ShipmentXml(second.Id, null, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}{ShipmentXml(second.Id, second.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo(second.Number));
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-    }
-
-    [Test]
-    public async Task FormerMemberChangesDoNotResetAcknowledgementWithoutCurrentXmlMembership()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        monitor.Put(Snapshot("CMR-1", first, second));
-        var original = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Source.DeclarationXml[MainDec] = original;
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(second.Id, second.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Put(Snapshot("CMR-1", first with { Decision = "90" }, second));
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = original;
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        Assert.That(monitor.Logger.Entries.Where(entry => entry.Level == LogLevel.Warning), Is.Empty);
-    }
-
-    [TestCase(null, "")]
-    [TestCase("invalid", "<IndGid>not-a-guid</IndGid>")]
-    [TestCase("", "<IndGid>{00000000-0000-0000-0000-000000000001}</IndGid>")]
-    [TestCase("{00000000-0000-0000-0000-000000000002}", "")]
-    public async Task XmlNumbersDiscoverMembersWithoutUsableReferencesOrIndGid(string? reference, string indGid)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("000Ab c") with { DeclarationReference = reference };
-        monitor.Put(new AltaRegisterSnapshot("CMR-1",
-            new Dictionary<Guid, AltaDeclaration> { [MainDec] = new(MainDec, "DEC-1", "40") },
-            new Dictionary<Guid, AltaParcel> { [parcel.Id] = parcel }));
-        monitor.Source.DeclarationXml[MainDec] = $"""
-            <AltaExpressCargoDeclaration><GoodsShipment_HouseShipment>
-            {indGid}<HouseWaybillDetails_PrDocumentNumber>&#x2003;000Ab c&#xA0;</HouseWaybillDetails_PrDocumentNumber>
-            {ValidGoodsLine}</GoodsShipment_HouseShipment></AltaExpressCargoDeclaration>
-            """;
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo("000Ab c"));
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        Assert.That(monitor.Source.XmlReads, Is.EqualTo(new[] { MainDec, MainDec }));
-    }
-
-    [TestCase("001", "01")]
-    [TestCase("AbC", "abc")]
-    [TestCase("A B", "AB")]
-    public async Task XmlNumbersPreserveLeadingZerosCaseAndInternalCharacters(string tableNumber, string xmlNumber)
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel(tableNumber);
-        monitor.Put(Snapshot("CMR-1", parcel));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(parcel.Id, xmlNumber, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Is.Empty);
-        Assert.That(monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message,
-            Does.Contain("HouseWaybillDetails_PrDocumentNumber").And.Contain(xmlNumber).And.Contain("CMR-1"));
-    }
-
-    [Test]
-    public async Task XmlOnlyMembershipChangesDoNotQueueFreshOrAcknowledgedWork()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var second = Parcel("0002");
-        monitor.Put(Snapshot("CMR-1", first, second));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(second.Id, second.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}{ShipmentXml(second.Id, second.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        monitor.Put(Snapshot("CMR-1", first, second with { DeclarationReference = "invalid-but-changed" }));
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Last().Assignments.Single().ParcelNumber, Is.EqualTo(second.Number));
-    }
-
-    [Test]
-    public async Task SharedParcelHasIndependentDecAcknowledgementsAndRetries()
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001");
-        var secondDec = Guid.NewGuid();
-        var snapshot = Snapshot("CMR-1", parcel);
-        monitor.Put(snapshot with { Declarations = new Dictionary<Guid, AltaDeclaration>
-        {
-            [MainDec] = new(MainDec, "DEC-1", "40"), [secondDec] = new(secondDec, "DEC-2", "40")
-        } });
-        monitor.Source.DeclarationXml[MainDec] = "<AltaExpressCargoDeclaration>";
-        monitor.Source.DeclarationXml[secondDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(parcel.Id, parcel.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().DecCode, Is.EqualTo("DEC-2"));
-        monitor.Source.DeclarationXml[MainDec] = monitor.Source.DeclarationXml[secondDec];
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(1));
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Select(batch => batch.DecCode), Is.EqualTo(new[] { "DEC-2", "DEC-1" }));
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions, Has.Count.EqualTo(2));
-    }
-
-    [Test]
-    public async Task NewlyNumberedDecDiscoversUnchangedRowsWithoutAReference()
-    {
-        using var monitor = new MonitoringFixture();
-        var parcel = Parcel("0001") with { DeclarationReference = null };
-        var snapshot = new AltaRegisterSnapshot("CMR-1", new Dictionary<Guid, AltaDeclaration>
-        {
-            [MainDec] = new(MainDec, null, "40")
-        }, new Dictionary<Guid, AltaParcel> { [parcel.Id] = parcel });
-        monitor.Put(snapshot);
-        await monitor.PollAsync();
-        Assert.That(monitor.Source.XmlReads, Is.Empty);
-        Assert.That(monitor.Logger.Entries.Single(entry => entry.Level == LogLevel.Warning).Message, Does.Contain("parcel count unknown"));
-        monitor.Source.DeclarationXml[MainDec] = $"<AltaExpressCargoDeclaration>{ShipmentXml(Guid.NewGuid(), parcel.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Put(snapshot with { Declarations = new Dictionary<Guid, AltaDeclaration> { [MainDec] = new(MainDec, "DEC-1", "40") } });
-        monitor.Clock.UtcNow += TimeSpan.FromMinutes(1);
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single().Assignments.Single().ParcelNumber, Is.EqualTo(parcel.Number));
-    }
-
-    [Test]
-    public async Task CmrMembershipIsIsolatedEvenWhenParcelNumbersAndIndGidAreShared()
-    {
-        using var monitor = new MonitoringFixture();
-        var first = Parcel("0001");
-        var secondDec = Guid.NewGuid();
-        var otherCmr = Parcel("0001", secondDec) with { Decision = "90" };
-        monitor.Put(Snapshot("CMR-1", first), Snapshot("CMR-2", otherCmr));
-        var xml = $"<AltaExpressCargoDeclaration>{ShipmentXml(first.Id, first.Number, ValidGoodsLine)}</AltaExpressCargoDeclaration>";
-        monitor.Source.DeclarationXml[MainDec] = xml;
-        monitor.Source.DeclarationXml[secondDec] = xml;
-        await monitor.PollAsync();
-        Assert.That(monitor.Submissions.Single(batch => batch.CmrNumber == "CMR-1").Assignments.Single().Decision.Code, Is.EqualTo(10));
-        Assert.That(monitor.Submissions.Single(batch => batch.CmrNumber == "CMR-2").Assignments.Single().Decision.Code, Is.EqualTo(90));
-    }
-
-    private static AltaParcel Parcel(string number, Guid? dec = null) =>
-        new(Guid.NewGuid(), number, "{\\<" + (dec ?? MainDec).ToString("D") + "}", "10", null);
-
-    private static AltaRegisterSnapshot Snapshot(string cmr, params AltaParcel[] parcels)
-    {
-        var declarations = parcels.Where(parcel => AltaSourceValues.ReadDeclarationReference(parcel.DeclarationReference) is not null)
-            .GroupBy(parcel => AltaSourceValues.ReadDeclarationReference(parcel.DeclarationReference)!.Value)
-            .ToDictionary(group => group.Key, group => new AltaDeclaration(group.Key, group.Key.ToString("N"), "10"));
-        return new AltaRegisterSnapshot(cmr, declarations, parcels.ToDictionary(parcel => parcel.Id));
-    }
-
     private sealed class MonitoringFixture : IDisposable
     {
         private readonly RecordingHttpHandler _handler;
@@ -1092,6 +666,7 @@ public sealed class MonitoringTests
         public HttpStatusCode WorklistStatus { get; set; } = HttpStatusCode.OK;
         public Action? OnSubmit { get; set; }
         public bool ConflictNextSubmission { get; set; }
+        public bool FailNextSubmission { get; set; }
 
         public MonitoringFixture()
         {
@@ -1110,7 +685,7 @@ public sealed class MonitoringTests
 
         public Task PollAsync() => _monitor.RunAsync(Configuration.Current, CancellationToken.None);
 
-        public void Put(params AltaRegisterSnapshot[] snapshots)
+        public void Put(params XmlSnapshot[] snapshots)
         {
             Cmrs = snapshots.Select(snapshot => snapshot.Cmr).ToArray();
             Source.Snapshots = snapshots.ToDictionary(snapshot => snapshot.Cmr);
@@ -1129,6 +704,11 @@ public sealed class MonitoringTests
                 ConflictNextSubmission = false;
                 Cmrs = [];
                 return Reply(new { code = "AltaScopeChanged" }, HttpStatusCode.Conflict);
+            }
+            if (FailNextSubmission)
+            {
+                FailNextSubmission = false;
+                return Reply(new { code = "UnknownOutcome" }, HttpStatusCode.ServiceUnavailable);
             }
             return Reply(new AltaBatchResult(batch.CmrNumber, batch.DecCode, batch.Assignments.Count,
                 batch.Assignments.Select((item, index) =>
@@ -1154,54 +734,33 @@ public sealed class MonitoringTests
 
     private sealed class SourceFixture : IAltaSource
     {
-        public Dictionary<string, AltaRegisterSnapshot> Snapshots { get; set; } = [];
+        public Dictionary<string, XmlSnapshot> Snapshots { get; set; } = [];
+        public Dictionary<Guid, string> DeclarationXml { get; } = [];
+        public List<Guid> XmlReads { get; } = [];
         public List<string[]> Lookups { get; } = [];
         public List<int> GroupSizes { get; } = [];
         public int MaxRegistersPerRead { get; set; } = int.MaxValue;
+        public bool FailRead { get; set; }
         public Action? AfterRead { get; set; }
-        public string? Missing { get; set; }
-        public Dictionary<Guid, string> DeclarationXml { get; } = [];
-        public List<Guid> XmlReads { get; } = [];
-        public string Description { get; set; } = "Original goods";
-        public Dictionary<Guid, string> ParcelDescriptions { get; } = [];
-        public IReadOnlyList<AltaPayment> Payments { get; set; } = [];
 
         public async Task<AltaSourceRead> ReadAsync(RuntimeDatabaseTarget target, IReadOnlyList<string> cmrs,
             CancellationToken token)
         {
             GroupSizes.Add(cmrs.Count);
-            if (cmrs.Count > MaxRegistersPerRead)
-                throw new TimeoutException();
+            if (cmrs.Count > MaxRegistersPerRead) throw new TimeoutException();
+            if (FailRead) throw new IOException("Simulated source read failure");
             var snapshots = cmrs.Select(cmr => Snapshots[cmr]).ToArray();
-            var requested = snapshots.SelectMany(snapshot => snapshot.Declarations.Values)
-                .Where(declaration => !string.IsNullOrWhiteSpace(declaration.Number)).Select(declaration => declaration.Id)
-                .Distinct().ToArray();
-            if (requested.Length > 0)
-                Lookups.Add(snapshots.SelectMany(snapshot => snapshot.Parcels.Values).Select(parcel => parcel.Number)
-                    .Distinct(StringComparer.Ordinal).ToArray());
+            var registers = snapshots.Select(snapshot => new AltaRegisterSnapshot(snapshot.Cmr,
+                snapshot.Declarations.ToDictionary(d => d.Id, d => new AltaDeclaration(d.Id, d.Number, d.Procedure)))).ToArray();
             var details = new Dictionary<Guid, AltaDeclarationDetails>();
-            foreach (var declarationId in requested)
+            foreach (var declaration in snapshots.SelectMany(s => s.Declarations).Where(d => !string.IsNullOrWhiteSpace(d.Number)).DistinctBy(d => d.Id))
             {
-                XmlReads.Add(declarationId);
-                if (DeclarationXml.TryGetValue(declarationId, out var xml))
-                {
-                    using var stream = new MemoryStream(Encoding.UTF8.GetBytes(xml));
-                    details.Add(declarationId, await AltaDeclarationDocument.ReadAsync(stream, token));
-                    continue;
-                }
-                var members = snapshots.SelectMany(snapshot => snapshot.Parcels.Values)
-                    .Where(parcel => AltaSourceValues.ReadDeclarationReference(parcel.DeclarationReference) == declarationId)
-                    .ToArray();
-                details.Add(declarationId, new AltaDeclarationDetails(members.GroupBy(parcel => parcel.Number.Trim(), StringComparer.Ordinal)
-                    .ToDictionary(group => group.Key, group => (IReadOnlyList<AltaShipmentRead>)group.Select(parcel =>
-                        parcel.Number == Missing
-                            ? new AltaShipmentRead(null, "Missing GoodsShipment_HouseShipment/GoodsItemDetails")
-                            : new AltaShipmentRead(new AltaShipment(parcel.Number.Trim(), null, Payments, null,
-                                [new(ParcelDescriptions.GetValueOrDefault(parcel.Id, Description), null, 1, 0)])))
-                        .ToArray(), StringComparer.Ordinal)));
+                XmlReads.Add(declaration.Id);
+                details.Add(declaration.Id, await Parse(DeclarationXml.GetValueOrDefault(declaration.Id, declaration.Xml)));
             }
+            if (details.Count > 0) Lookups.Add(details.Values.SelectMany(d => d.Shipments.Keys).ToArray());
             AfterRead?.Invoke();
-            return new AltaSourceRead(snapshots, details);
+            return new AltaSourceRead(registers, details);
         }
     }
 }

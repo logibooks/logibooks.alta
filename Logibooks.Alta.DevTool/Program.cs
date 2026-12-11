@@ -15,9 +15,10 @@ internal static class Program
           import --cmr <cmr> <archive.zip|parcel.xml>
           declare --cmr <cmr> --dec <number> --procedure <code> [--parcel <number> ...] [--decision-at <ISO timestamp with offset>]
           redeclare --cmr <cmr> --dec <new number> --procedure <code> [--parcel <number> ...] [--decision-at <ISO timestamp with offset>]
-          decide --cmr <cmr> --dec <number> --code <1..99> [--parcel <number>] [--weight-kg <kg>]
+          decide --cmr <cmr> --dec <number> --code <1..99> [--parcel <number>] [--weight-kg <kg>] [--decision-at <ISO timestamp with offset>]
 
         Without --parcel, redeclare assigns every parcel in the CMR to the new DEC.
+        decide updates DEC XML and uses the current local time unless --decision-at is supplied.
         Set ALTA_DEV_WRITER_CONNECTION_STRING for the marked development database.
         """;
 
@@ -67,7 +68,7 @@ internal static class Program
         {
             "import" => CommandOptions.Parse(options, allowFile: true, "cmr"),
             "declare" or "redeclare" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "procedure", "parcel", "decision-at"),
-            "decide" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "code", "parcel", "weight-kg"),
+            "decide" => CommandOptions.Parse(options, allowFile: false, "cmr", "dec", "code", "parcel", "weight-kg", "decision-at"),
             _ => throw new InvalidDataException(Usage)
         };
         var cmr = NativeValues.Required(parsed.One("cmr"), "CMR", 20);
@@ -93,11 +94,12 @@ internal static class Program
 
         var code = NativeValues.Code(parsed.One("code")!, "Decision code");
         var parcel = parsed.One("parcel", required: false) is { } selection
-            ? NativeValues.Required(selection, "Parcel number", 30) : null;
+            ? NativeValues.XmlParcelNumber(selection) : null;
         var weight = parsed.One("weight-kg", required: false) is { } rawWeight ? NativeValues.Weight(rawWeight) : (decimal?)null;
         if (weight.HasValue && parcel is null)
             throw new InvalidDataException("Select one --parcel when overriding its weight.");
-        return DevelopmentStore.RunAsync(connection, store => store.DecideAsync(cmr, number, code, parcel, weight));
+        var decisionTime = parsed.One("decision-at", required: false) is { } rawTime ? NativeValues.DecisionAt(rawTime) : (DateTimeOffset?)null;
+        return DevelopmentStore.RunAsync(connection, store => store.DecideAsync(cmr, number, code, parcel, weight, decisionTime));
     }
 
     private sealed class CommandOptions
