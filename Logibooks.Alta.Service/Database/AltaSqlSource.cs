@@ -11,11 +11,8 @@ namespace Logibooks.Alta.Database;
 
 internal sealed record AltaDeclaration(Guid Id, string? Number, string? Procedure);
 
-internal sealed record AltaParcel(
-    Guid Id, string Number, string? DeclarationReference, string? Decision, decimal? WeightKg);
-
 internal sealed record AltaRegisterSnapshot(
-    string Cmr, IReadOnlyDictionary<Guid, AltaDeclaration> Declarations, IReadOnlyDictionary<Guid, AltaParcel> Parcels);
+    string Cmr, IReadOnlyDictionary<Guid, AltaDeclaration> Declarations);
 
 internal sealed record AltaSourceRead(
     IReadOnlyList<AltaRegisterSnapshot> Registers,
@@ -43,12 +40,6 @@ internal sealed class AltaSqlSource : IAltaSource
             WHERE k.[value] COLLATE DATABASE_DEFAULT = TRIM(@whitespace FROM CONVERT(nvarchar(4000), e.AviaNum))
         );
 
-        SELECT p.AVIANUM, p.DOCGID, p.Num, p.REESTRGID, p.DECISION, p.ALLWEIGHT
-        FROM dbo.IndPostList AS p
-        WHERE EXISTS (
-            SELECT 1 FROM OPENJSON(@keys) AS k
-            WHERE k.[value] COLLATE DATABASE_DEFAULT = TRIM(@whitespace FROM CONVERT(nvarchar(4000), p.AVIANUM))
-        );
         """;
 
     public async Task<AltaSourceRead> ReadAsync(RuntimeDatabaseTarget target, IReadOnlyList<string> cmrs,
@@ -70,7 +61,7 @@ internal sealed class AltaSqlSource : IAltaSource
             state is byte and 1 ? IsolationLevel.Snapshot : IsolationLevel.Serializable, readToken);
 
         var rows = await ReadRegistersAsync(transaction, cmrs, readToken);
-        var registers = rows.Select(row => new AltaRegisterSnapshot(row.Cmr, row.Declarations, row.Parcels)).ToArray();
+        var registers = rows.Select(row => new AltaRegisterSnapshot(row.Cmr, row.Declarations)).ToArray();
         var ids = registers.SelectMany(register => register.Declarations.Values)
             .Where(declaration => !string.IsNullOrWhiteSpace(declaration.Number))
             .Select(declaration => declaration.Id).ToHashSet();
@@ -84,7 +75,6 @@ internal sealed class AltaSqlSource : IAltaSource
     {
         var declarations = cmrs.ToDictionary(cmr => cmr, _ => new Dictionary<Guid, AltaDeclaration>(),
             StringComparer.Ordinal);
-        var parcels = cmrs.ToDictionary(cmr => cmr, _ => new Dictionary<Guid, AltaParcel>(), StringComparer.Ordinal);
         await using var command = CreateCommand(transaction, SnapshotSql);
         AddKeys(command, cmrs);
         await using var reader = await command.ExecuteReaderAsync(token);
@@ -97,18 +87,7 @@ internal sealed class AltaSqlSource : IAltaSource
             rows.Add(id, new AltaDeclaration(id, number, ReadText(reader, 4)?.Trim()));
         }
 
-        await reader.NextResultAsync(token);
-        while (await reader.ReadAsync(token))
-        {
-            if (!parcels.TryGetValue(ReadText(reader, 0)?.Trim() ?? "", out var rows))
-                continue;
-            var id = reader.GetGuid(1);
-            var weight = reader.IsDBNull(5) ? (double?)null : reader.GetDouble(5);
-            rows.Add(id, new AltaParcel(id, ReadText(reader, 2)?.Trim() ?? "", ReadText(reader, 3)?.Trim(),
-                ReadText(reader, 4)?.Trim(), weight is >= 0 and < 10_000_000 ? (decimal)weight.Value : null));
-        }
-
-        return cmrs.Select(cmr => new RegisterRows(cmr, declarations[cmr], parcels[cmr])).ToArray();
+        return cmrs.Select(cmr => new RegisterRows(cmr, declarations[cmr])).ToArray();
     }
 
     private static async Task<Dictionary<Guid, AltaDeclarationDetails>> ReadDeclarationDetailsAsync(
@@ -155,5 +134,5 @@ internal sealed class AltaSqlSource : IAltaSource
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 
     private sealed record RegisterRows(
-        string Cmr, Dictionary<Guid, AltaDeclaration> Declarations, Dictionary<Guid, AltaParcel> Parcels);
+        string Cmr, Dictionary<Guid, AltaDeclaration> Declarations);
 }

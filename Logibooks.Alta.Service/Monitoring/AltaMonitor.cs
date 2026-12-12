@@ -141,7 +141,7 @@ internal sealed class AltaMonitor(
                 state.Registers.TryGetValue(snapshot.Cmr, out var baseline);
                 var current = CompareSnapshot(target, snapshot, baseline, read, now);
                 state.Registers[snapshot.Cmr] = current;
-                var declarations = current.Deliveries.Values.Where(delivery => delivery.IsDue(now) &&
+                var declarations = current.Deliveries.Values.Where(delivery => delivery.Available && delivery.IsDue(now) &&
                         !string.IsNullOrWhiteSpace(delivery.Observation.Declaration.Number))
                     .GroupBy(delivery => delivery.Observation.Declaration.Id);
                 if (!await SubmitDeclarationsAsync(configuration, scope, target, snapshot.Cmr, declarations, read, token))
@@ -174,49 +174,24 @@ internal sealed class AltaMonitor(
     private RegisterState CompareSnapshot(RuntimeDatabaseTarget target, AltaRegisterSnapshot snapshot,
         RegisterState? baseline, AltaSourceRead read, DateTimeOffset now)
     {
-        var current = new Dictionary<(Guid DecId, string Number), Delivery>();
+        var current = baseline?.Deliveries
+            .Where(pair => snapshot.Declarations.ContainsKey(pair.Key.DecId))
+            .ToDictionary(pair => pair.Key, pair => pair.Value with
+            {
+                Observation = new Observation(pair.Key.Number, snapshot.Declarations[pair.Key.DecId]),
+                Available = false
+            }) ?? [];
         var discoveries = new Dictionary<Guid, Discovery>();
-        var parcels = snapshot.Parcels.Values.Where(parcel => parcel.Number.Trim().Length > 0)
-            .GroupBy(parcel => parcel.Number.Trim(), StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.OrderBy(parcel => parcel.Id).ToArray(), StringComparer.Ordinal);
-        var changed = parcels.Where(group => group.Value.Any(parcel =>
-                baseline?.Snapshot.Parcels.GetValueOrDefault(parcel.Id) != parcel))
-            .Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
-        var previousByDec = baseline?.Deliveries.GroupBy(pair => pair.Key.DecId)
-            .ToDictionary(group => group.Key, group => group.ToArray());
-
         foreach (var declaration in snapshot.Declarations.Values)
         {
             var discovery = baseline?.Discoveries.GetValueOrDefault(declaration.Id) ?? new Discovery();
             discoveries.Add(declaration.Id, discovery);
-            // Preserve acknowledgements even if XML membership temporarily disappears. Only table changes reset them.
-            foreach (var (key, previous) in previousByDec?.GetValueOrDefault(declaration.Id) ?? [])
-            {
-                if (parcels.TryGetValue(key.Number, out var rows))
-                {
-                    var observation = new Observation(key.Number, declaration, rows);
-                    current.Add(key, previous with { Observation = observation });
-                }
-            }
-            if (string.IsNullOrWhiteSpace(declaration.Number))
-            {
-                if (discovery.IsDue(now))
-                {
-                    logger.LogWarning("Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: Missing DEC number " +
-                        "(ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent); parcel count unknown",
-                        target.Name, snapshot.Cmr, declaration.Id);
-                    discovery.Defer(now);
-                }
-                continue;
-            }
             read.DeclarationDetails.TryGetValue(declaration.Id, out var details);
-            var failure = details is null
-                ? "Missing Docs record with DOCTYP ExpressCargoDeclaration"
-                : details.Failure;
+            var failure = string.IsNullOrWhiteSpace(declaration.Number)
+                ? "Missing DEC number (ExpressCargoDeclarationList.RegNum and Docs.REGNUM are both blank or absent); parcel count unknown"
+                : details is null ? "Missing Docs record with DOCTYP ExpressCargoDeclaration" : details.Failure;
             if (failure is not null)
             {
-                if (discovery.Initialized)
-                    discovery.PendingNumbers.UnionWith(changed);
                 if (discovery.IsDue(now))
                 {
                     Warn(failure);
@@ -224,91 +199,69 @@ internal sealed class AltaMonitor(
                 }
                 continue;
             }
-
-            var failures = new List<string>(details!.MembershipFailures ?? []);
-            var numbers = details.ShipmentNumbers ?? details.Shipments.Keys.Cast<string?>().ToArray();
-            var due = discovery.IsDue(now);
-            var discover = new HashSet<string>(StringComparer.Ordinal);
-            var retryPositions = due ? discovery.FindRetryPositions(numbers) : [];
-            var unresolved = new Dictionary<int, string?>();
-            for (var index = 0; index < numbers.Count; index++)
+            if (!discovery.Initialized && !discovery.IsDue(now))
+                continue;
+            discovery.Initialized = true;
+            if (details!.MembershipFailures is { Count: > 0 } failures)
             {
-                var number = numbers[index];
-                if (string.IsNullOrEmpty(number) || !parcels.ContainsKey(number))
-                {
-                    if (due && (!discovery.Initialized || retryPositions.Contains(index)))
-                        unresolved.Add(index, number);
-                    continue;
-                }
-                if (due && (!discovery.Initialized || retryPositions.Contains(index)))
-                    discover.Add(number);
-            }
-            foreach (var number in details.Shipments.Keys)
-            {
-                if (!parcels.TryGetValue(number, out var rows))
-                {
-                    failures.Add($"XML HouseWaybillDetails_PrDocumentNumber '{number}' has no matching IndPostList.Num in this CMR");
-                    continue;
-                }
-                var key = (declaration.Id, number);
-                var rowChanged = changed.Contains(number) || due && discovery.PendingNumbers.Contains(number);
-                if (rowChanged || discover.Contains(number) && !current.ContainsKey(key))
-                {
-                    current[key] = new Delivery(new Observation(number, declaration, rows));
-                    discovery.PendingNumbers.Remove(number);
-                }
-            }
-            if (failures.Count > 0 && discovery.Initialized)
-                discovery.PendingNumbers.UnionWith(changed.Where(number => !details.Shipments.ContainsKey(number)));
-            if (due)
-            {
-                discovery.UnresolvedShipments.Clear();
-                foreach (var entry in unresolved)
-                    discovery.UnresolvedShipments.Add(entry.Key, entry.Value);
-                if (numbers.Count > 0)
-                    discovery.Initialized = true;
-                if (failures.Count > 0)
+                if (discovery.IsDue(now))
                 {
                     foreach (var reason in failures)
                         Warn(reason);
                     discovery.Defer(now);
                 }
-                else
+            }
+            else
+                discovery.ResetBackoff();
+
+            foreach (var number in details.Shipments.Keys)
+            {
+                var key = (declaration.Id, number);
+                var observation = new Observation(number, declaration);
+                var delivery = current.GetValueOrDefault(key) ?? new Delivery(observation);
+                var assignment = BuildAssignment(observation, read, out var reason);
+                if (assignment is null)
                 {
-                    discovery.ResetBackoff();
-                    discovery.PendingNumbers.Clear();
-                    discovery.PendingNumbers.TrimExcess();
+                    if (delivery.Validation.IsDue(now))
+                    {
+                        Warn($"Parcel {number}: {reason}");
+                        delivery.Validation.Defer(now);
+                    }
+                    if (delivery.IsDue(now))
+                        delivery.Defer(now);
+                    current[key] = delivery;
+                    continue;
                 }
+
+                // Compare successive observed versions, not only the last acknowledged value:
+                // an uncertain B followed by A must send A even if an earlier A was acknowledged.
+                if (delivery.LastTrigger is { } previous && !SameTrigger(previous, assignment))
+                    delivery = new Delivery(observation);
+                current[key] = delivery with
+                {
+                    LastTrigger = new DecisionTrigger(assignment.Decision.Code, assignment.Decision.DecisionAt, assignment.Payments),
+                    Available = true, Validation = new Discovery()
+                };
             }
 
             void Warn(string reason) => logger.LogWarning(
                 "Deferred Alta {DatabaseTarget} / {Cmr} / DEC DOCGID {DecId}: {Reason}",
                 target.Name, snapshot.Cmr, declaration.Id, reason);
         }
-        return new RegisterState(snapshot, current, discoveries);
+        return new RegisterState(current, discoveries);
     }
+
+    private static bool SameTrigger(DecisionTrigger left, AltaAssignment right) =>
+        left.Code == right.Decision.Code &&
+        (left.DecisionAt is { } leftTime
+            ? right.Decision.DecisionAt is { } rightTime && leftTime.EqualsExact(rightTime)
+            : right.Decision.DecisionAt is null) &&
+        left.Payments.SequenceEqual(right.Payments);
 
     private static AltaAssignment? BuildAssignment(Observation observation,
         AltaSourceRead read, out string? failure)
     {
         var declaration = observation.Declaration;
-        var decisionCode = 0;
-        foreach (var parcel in observation.Parcels)
-        {
-            if (!int.TryParse(parcel.Decision, NumberStyles.None, CultureInfo.InvariantCulture, out var code) || code is < 1 or > 99)
-            {
-                failure = string.IsNullOrWhiteSpace(parcel.Decision)
-                    ? $"Missing customs decision code in IndPostList.DECISION for IndPost {parcel.Id}, DEC {declaration.Id}"
-                    : $"Invalid customs decision code in IndPostList.DECISION for IndPost {parcel.Id}, DEC {declaration.Id} (expected an integer from 1 to 99)";
-                return null;
-            }
-            if (decisionCode != 0 && decisionCode != code)
-            {
-                failure = $"Conflicting IndPostList.DECISION codes for parcel {observation.ParcelNumber}, DEC {declaration.Id}";
-                return null;
-            }
-            decisionCode = code;
-        }
         if (!short.TryParse(declaration.Procedure, NumberStyles.None, CultureInfo.InvariantCulture, out _))
         {
             failure = string.IsNullOrWhiteSpace(declaration.Procedure)
@@ -317,7 +270,6 @@ internal sealed class AltaMonitor(
             return null;
         }
 
-        // Use shipment details only for a queued assignment. XML values never participate in snapshot comparison.
         if (!read.DeclarationDetails.TryGetValue(declaration.Id, out var details))
         {
             failure = $"Missing Docs record for DEC {declaration.Id} with DOCTYP ExpressCargoDeclaration";
@@ -331,7 +283,7 @@ internal sealed class AltaMonitor(
 
         if (!details.Shipments.TryGetValue(observation.ParcelNumber, out var matches))
         {
-            failure = $"DEC {declaration.Id} XML has no HouseWaybillDetails_PrDocumentNumber matching IndPostList.Num '{observation.ParcelNumber}'";
+            failure = $"DEC {declaration.Id} XML has no HouseWaybillDetails_PrDocumentNumber '{observation.ParcelNumber}'";
             return null;
         }
         var shipments = new List<AltaShipment>();
@@ -346,6 +298,11 @@ internal sealed class AltaMonitor(
         }
 
         var first = shipments[0];
+        if (shipments.Any(item => item.DecisionCode != first.DecisionCode))
+        {
+            failure = $"Conflicting DEC XML Design codes across shipments for DEC {declaration.Id}";
+            return null;
+        }
         if (shipments.Any(item => !item.Payments.SequenceEqual(first.Payments)))
         {
             failure = $"Conflicting DEC XML CustomsPaymentDetails across shipments for DEC {declaration.Id}";
@@ -367,13 +324,13 @@ internal sealed class AltaMonitor(
         // Equal instants can represent different written dates when the offsets cross midnight.
         DateTimeOffset? decisionAt = first.DecisionAt is { } firstDecisionAt &&
             shipments.All(item => item.DecisionAt?.Date == firstDecisionAt.Date)
-                ? firstDecisionAt
+                ? shipments.Select(item => item.DecisionAt!.Value).OrderBy(time => time.Offset.Ticks).First()
                 : null;
-        var weights = shipments.SelectMany(shipment => observation.Parcels.Select(parcel => shipment.WeightKg ?? parcel.WeightKg))
+        var weights = shipments.Select(shipment => shipment.WeightKg)
             .Distinct().Take(2).ToArray();
         failure = null;
         return new AltaAssignment(observation.ParcelNumber, first.Goods,
-            new AltaDecision(decisionCode, declaration.Procedure!, decisionAt), first.Payments,
+            new AltaDecision(first.DecisionCode, declaration.Procedure!, decisionAt), first.Payments,
             weights.Length == 1 ? weights[0] : null);
     }
 
@@ -513,55 +470,24 @@ internal sealed class AltaMonitor(
         }
     }
 
-    private sealed record RegisterState(AltaRegisterSnapshot Snapshot,
+    private sealed record RegisterState(
         Dictionary<(Guid DecId, string Number), Delivery> Deliveries, Dictionary<Guid, Discovery> Discoveries);
 
-    private sealed record Observation(string ParcelNumber, AltaDeclaration Declaration,
-        IReadOnlyList<AltaParcel> Parcels);
+    private sealed record Observation(string ParcelNumber, AltaDeclaration Declaration);
+
+    private sealed record DecisionTrigger(int Code, DateTimeOffset? DecisionAt, IReadOnlyList<AltaPayment> Payments);
 
     private sealed record Discovery : RetryState
     {
         public bool Initialized { get; set; }
-        public Dictionary<int, string?> UnresolvedShipments { get; } = [];
-        public HashSet<string> PendingNumbers { get; } = new(StringComparer.Ordinal);
-
-        public HashSet<int> FindRetryPositions(IReadOnlyList<string?> numbers)
-        {
-            var selected = new HashSet<int>();
-            var matched = new HashSet<int>();
-            // Preserve each occurrence before following numbers moved by inserted/removed shipments.
-            foreach (var (position, number) in UnresolvedShipments)
-                if (position < numbers.Count && string.Equals(numbers[position], number, StringComparison.Ordinal))
-                {
-                    selected.Add(position);
-                    matched.Add(position);
-                }
-            var positions = numbers.Select((number, position) => (Number: number, Position: position))
-                .Where(item => !string.IsNullOrEmpty(item.Number))
-                .GroupBy(item => item.Number!, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => new Queue<int>(group.Select(item => item.Position)), StringComparer.Ordinal);
-            foreach (var (position, number) in UnresolvedShipments)
-            {
-                if (matched.Contains(position) || number is null || !positions.TryGetValue(number, out var candidates))
-                    continue;
-                while (candidates.TryPeek(out var candidate) && selected.Contains(candidate))
-                    candidates.Dequeue();
-                if (candidates.TryDequeue(out var current))
-                {
-                    selected.Add(current);
-                    matched.Add(position);
-                }
-            }
-            // A missing/corrected number can recover in its old position. Removed positions retire.
-            foreach (var position in UnresolvedShipments.Keys)
-                if (!matched.Contains(position) && position < numbers.Count)
-                    selected.Add(position);
-            return selected;
-        }
     }
 
-    private sealed record Delivery(Observation Observation) : RetryState;
-
+    private sealed record Delivery(Observation Observation) : RetryState
+    {
+        public DecisionTrigger? LastTrigger { get; init; }
+        public bool Available { get; init; }
+        public Discovery Validation { get; init; } = new();
+    }
     private abstract record RetryState
     {
         private DateTimeOffset _nextAttempt;
