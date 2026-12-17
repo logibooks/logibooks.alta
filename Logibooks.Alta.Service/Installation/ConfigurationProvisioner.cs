@@ -2,6 +2,8 @@
 // All rights reserved.
 // This file is a part of Logibooks Alta adapter
 
+using Logibooks.Alta.Configuration;
+using Logibooks.Alta.Monitoring;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Runtime.Versioning;
@@ -10,26 +12,42 @@ namespace Logibooks.Alta.Installation;
 
 internal interface IFileAclProtector
 {
-    void Protect(string directoryPath, string filePath);
+    void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile);
 }
 
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsFileAclProtector : IFileAclProtector
 {
-    public void Protect(string directoryPath, string filePath)
+    public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile)
     {
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("Configuration ACLs require Windows.");
         }
 
-        new DirectoryInfo(directoryPath).SetAccessControl(CreateDirectorySecurity());
-        new FileInfo(filePath).SetAccessControl(CreateFileSecurity());
-        var logDirectory = Directory.CreateDirectory(Path.Combine(directoryPath, ServiceConstants.LogDirectoryName));
-        logDirectory.SetAccessControl(CreateLogDirectorySecurity());
+        // Never replace the ACL of an existing user-selected folder.
+        var defaultFile = ConfigurationPaths.GetDefaultConfigurationPath();
+        var defaultDirectory = Path.GetDirectoryName(defaultFile)!;
+        if (newDirectory || directoryPath.Equals(defaultDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            new DirectoryInfo(directoryPath).SetAccessControl(CreateDirectorySecurity(directoryPath, logs));
+        }
+        if (newFile || filePath.Equals(defaultFile, StringComparison.OrdinalIgnoreCase))
+        {
+            new FileInfo(filePath).SetAccessControl(CreateFileSecurity());
+        }
+
+        if (logs is not null && (!Directory.Exists(logs) ||
+            logs.Equals(Path.Combine(defaultDirectory, ServiceConstants.LogDirectoryName), StringComparison.OrdinalIgnoreCase)))
+        {
+            Directory.CreateDirectory(logs).SetAccessControl(CreateLogDirectorySecurity());
+        }
     }
 
-    internal static DirectorySecurity CreateDirectorySecurity() => CreateDirectorySecurity(FileSystemRights.ReadAndExecute);
+    internal static DirectorySecurity CreateDirectorySecurity(string directoryPath, string? logs) =>
+        directoryPath.Equals(logs, StringComparison.OrdinalIgnoreCase)
+            ? CreateLogDirectorySecurity()
+            : CreateDirectorySecurity(FileSystemRights.ReadAndExecute);
 
     internal static DirectorySecurity CreateLogDirectorySecurity() => CreateDirectorySecurity(FileSystemRights.Modify);
 
@@ -87,14 +105,17 @@ internal interface IConfigurationProvisioner
 
 internal sealed class ConfigurationProvisioner(
     string configurationPath,
-    IFileAclProtector aclProtector) : IConfigurationProvisioner
+    IFileAclProtector aclProtector,
+    string? logDirectory = null) : IConfigurationProvisioner
 {
     public void EnsureConfiguration()
     {
         var configurationDirectory = Path.GetDirectoryName(configurationPath)
             ?? throw new InvalidOperationException("The configuration path has no parent directory.");
+        var newDirectory = !Directory.Exists(configurationDirectory);
         Directory.CreateDirectory(configurationDirectory);
-        if (!File.Exists(configurationPath))
+        var newFile = !File.Exists(configurationPath);
+        if (newFile)
         {
             using var template = typeof(ConfigurationProvisioner).Assembly.GetManifestResourceStream(
                 ServiceConstants.ConfigurationTemplateFileName)
@@ -103,6 +124,19 @@ internal sealed class ConfigurationProvisioner(
             template.CopyTo(destination);
         }
 
-        aclProtector.Protect(configurationDirectory, configurationPath);
+        using var configuration = new ConfigurationManager();
+        configuration.AddJsonFile(configurationPath);
+        // LocalService inherits machine settings, not the installing user's shell.
+        foreach (var key in new[] { "Logging:File:Enabled", "Logging:File:Directory" })
+        {
+            var value = Environment.GetEnvironmentVariable(key.Replace(":", "__"), EnvironmentVariableTarget.Machine)
+                ?? Environment.GetEnvironmentVariable(key, EnvironmentVariableTarget.Machine);
+            if (value is not null)
+            {
+                configuration[key] = value;
+            }
+        }
+        var logs = RollingFileLogging.GetLogDirectory(configuration, configurationDirectory, logDirectory);
+        aclProtector.Protect(configurationDirectory, configurationPath, logs, newDirectory, newFile);
     }
 }

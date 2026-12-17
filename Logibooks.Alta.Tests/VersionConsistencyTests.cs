@@ -65,7 +65,9 @@ public sealed class VersionConsistencyTests
             Assert.That(installer, Does.Contain("PrivilegesRequiredOverridesAllowed=commandline dialog"));
             Assert.That(installer, Does.Contain(@"DefaultDirName={autopf}\Logibooks\Alta"));
             Assert.That(installer, Does.Contain("if (CurStep <> ssPostInstall) or not IsAdminInstallMode then"));
-            Assert.That(installer, Does.Contain("RunAdapter('/Install')"));
+            Assert.That(installer, Does.Contain("RunAdapter('/Install ' + AdapterArguments(''))"));
+            Assert.That(installer, Does.Contain("Parameters: \"{code:AdapterArguments}\""));
+            Assert.That(installer, Does.Contain("AfterInstall: ConfigureLauncher"));
             Assert.That(installer, Does.Contain("onlyifdoesntexist uninsneveruninstall; Check: not IsAdminInstallMode"));
         });
     }
@@ -111,9 +113,8 @@ public sealed class VersionConsistencyTests
 
         Assert.Multiple(() =>
         {
-            Assert.That(program, Does.Contain("if (OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService())"));
-            Assert.That(program, Does.Contain("AddWindowsService"));
-            Assert.That(program, Does.Contain("AddEventLog"));
+            Assert.That(program, Does.Contain("WindowsServiceHelpers.IsWindowsService()"));
+            Assert.That(program, Does.Not.Contain("AddEventLog"));
             Assert.That(program, Does.Contain("Service installation commands are supported only on Windows."));
         });
     }

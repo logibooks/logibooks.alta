@@ -2,8 +2,10 @@
 // All rights reserved.
 // This file is a part of Logibooks Alta adapter
 
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using System.Globalization;
@@ -16,6 +18,73 @@ namespace Logibooks.Alta.Tests;
 [NonParallelizable]
 public sealed class HostConstructionTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void BuildHost_UsesCommandLineLocationsAndNoEventLog(bool windowsService)
+    {
+        if (windowsService && !OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows service lifetime requires Windows.");
+        }
+
+        var root = Directory.CreateTempSubdirectory("alta paths ").FullName;
+        var config = Path.Combine(root, "selected file.json");
+        var logs = Path.Combine(root, "selected logs");
+        var configVariable = Configuration.ConfigurationPaths.ConfigurationPathEnvironmentVariable;
+        var originalConfig = Environment.GetEnvironmentVariable(configVariable);
+        var originalLogs = Environment.GetEnvironmentVariable("Logging__File__Directory");
+        try
+        {
+            Environment.SetEnvironmentVariable(configVariable, Path.Combine(root, "other.json"));
+            Environment.SetEnvironmentVariable("Logging__File__Directory", "ignored");
+            File.WriteAllText(config, """
+                { "Marker": "selected", "Logging": { "File": { "Enabled": true, "Directory": "other" } } }
+                """);
+            using (var host = ProgramEntry.BuildHost([$"--config={config}", "--log-dir", logs], windowsService))
+            {
+                Assert.That(host.Services.GetRequiredService<IConfiguration>()["Marker"], Is.EqualTo("selected"));
+                var providers = host.Services.GetServices<ILoggerProvider>().Select(p => p.GetType().Name).ToArray();
+                Assert.That(providers, Has.None.Contains("EventLogLoggerProvider"));
+                Assert.That(providers.Contains("ConsoleLoggerProvider"), Is.EqualTo(!windowsService));
+                if (OperatingSystem.IsWindows() && windowsService)
+                {
+                    var lifetime = (WindowsServiceLifetime)host.Services.GetRequiredService<IHostLifetime>();
+                    Assert.That(lifetime.AutoLog, Is.False);
+                    Assert.That(lifetime.ServiceName, Is.EqualTo(ServiceConstants.ServiceName));
+                }
+                host.Services.GetRequiredService<ILogger<HostConstructionTests>>().LogInformation("custom log test");
+            }
+            Assert.That(File.ReadAllText(Directory.GetFiles(logs, "alta-*.log").Single()), Does.Contain("custom log test"));
+            Assert.That(Directory.Exists(Path.Combine(root, "ignored")), Is.False);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(configVariable, originalConfig);
+            Environment.SetEnvironmentVariable("Logging__File__Directory", originalLogs);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestCase("Missing path for --config.", "--config")]
+    [TestCase("Missing path for --log-dir.", "--log-dir=")]
+    [TestCase("Missing path for --config.", "--config", "--log-dir", "logs")]
+    [TestCase("Invalid path for --log-dir.", "--log-dir", "invalid\0path")]
+    public async Task RunAsync_RejectsMissingOrInvalidPathValues(string expected, params string[] args)
+    {
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        try
+        {
+            Console.SetError(error);
+            Assert.That(await ProgramEntry.RunAsync(args), Is.EqualTo(1));
+            Assert.That(error.ToString().Trim(), Is.EqualTo(expected));
+        }
+        finally
+        {
+            Console.SetError(originalError);
+        }
+    }
+
     [Test]
     public void BuildHost_InForeground_UsesConsoleAndRollingFile()
     {

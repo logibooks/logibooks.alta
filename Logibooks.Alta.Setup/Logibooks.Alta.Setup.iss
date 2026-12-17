@@ -59,15 +59,29 @@ english.StartAltaShortcut={#EnglishStartShortcut}
 english.OpenAltaConfigurationShortcut={#EnglishConfigShortcut}
 russian.StartAltaShortcut={#RussianStartShortcut}
 russian.OpenAltaConfigurationShortcut={#RussianConfigShortcut}
+english.Locations=Configuration and logs
+russian.Locations=Конфигурация и журналы
+english.LocationsHint=Keep the defaults or choose custom locations. Existing configuration files are preserved.
+russian.LocationsHint=Оставьте пути по умолчанию или выберите свои. Существующий файл конфигурации будет сохранён.
+english.ServiceAccess=For existing custom locations, LocalService needs read access to the configuration and permission to modify the log folder.
+russian.ServiceAccess=В выбранных существующих папках учётной записи LocalService нужны права на чтение конфигурации и изменение файлов журнала.
+english.ConfigFile=Configuration file
+russian.ConfigFile=Файл конфигурации
+english.LogDirectory=Log folder (leave blank to use the configuration or the default Logs folder)
+russian.LogDirectory=Папка журналов (если пусто, используется путь из конфигурации или папка Logs)
+english.InvalidConfig=Enter an absolute path to a configuration file.
+russian.InvalidConfig=Введите полный путь к файлу конфигурации.
+english.InvalidLogs=Enter an absolute path to a log folder or leave it blank.
+russian.InvalidLogs=Введите полный путь к папке журналов или оставьте поле пустым.
 
 [Files]
 Source: "{#PublishDir}\Logibooks.Alta.Adapter.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Run-Alta.cmd"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsAdminInstallMode
-Source: "..\Logibooks.Alta.Service\appsettings.template.json"; DestDir: "{localappdata}\Logibooks\Alta"; DestName: "appsettings.json"; Flags: onlyifdoesntexist uninsneveruninstall; Check: not IsAdminInstallMode
+Source: "Run-Alta.cmd"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsAdminInstallMode; AfterInstall: ConfigureLauncher
+Source: "..\Logibooks.Alta.Service\appsettings.template.json"; DestDir: "{code:ConfigDirectory}"; DestName: "{code:ConfigName}"; Flags: onlyifdoesntexist uninsneveruninstall; Check: not IsAdminInstallMode
 
 [Icons]
-Name: "{group}\{cm:StartAltaShortcut}"; Filename: "{app}\Run-Alta.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\Logibooks.Alta.Adapter.exe"; Check: not IsAdminInstallMode
-Name: "{group}\{cm:OpenAltaConfigurationShortcut}"; Filename: "{sys}\notepad.exe"; Parameters: """{localappdata}\Logibooks\Alta\appsettings.json"""; Check: not IsAdminInstallMode
+Name: "{group}\{cm:StartAltaShortcut}"; Filename: "{app}\Logibooks.Alta.Adapter.exe"; Parameters: "{code:AdapterArguments}"; WorkingDir: "{app}"; Check: not IsAdminInstallMode
+Name: "{group}\{cm:OpenAltaConfigurationShortcut}"; Filename: "{sys}\notepad.exe"; Parameters: """{code:ConfigPath}"""; Check: not IsAdminInstallMode
 
 [InstallDelete]
 ; Remove the shortcut names used by console installers through v0.2.8.
@@ -92,13 +106,11 @@ var
   ServiceExisted: Boolean;
   RestartPreviousService: Boolean;
   ServiceInstallFailed: Boolean;
+  Locations: TInputFileWizardPage;
 
 function MsiEnumRelatedProducts(UpgradeCode: String; Reserved, Index: Cardinal;
   ProductCode: String): Cardinal;
   external 'MsiEnumRelatedProductsW@msi.dll stdcall delayload';
-
-function SetEnvironmentVariable(Name, Value: String): Boolean;
-  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 function GetInstalledName(Param: String): String;
 begin
@@ -113,11 +125,124 @@ begin
   Result := ExpandConstant('{app}\Logibooks.Alta.Adapter.exe');
 end;
 
+function ConfigPath(Param: String): String;
+begin
+  Result := Trim(Locations.Values[0]);
+end;
+
+function ConfigDirectory(Param: String): String;
+begin
+  Result := ExtractFileDir(ConfigPath(''));
+end;
+
+function ConfigName(Param: String): String;
+begin
+  Result := ExtractFileName(ConfigPath(''));
+end;
+
+function AdapterArguments(Param: String): String;
+var
+  Logs: String;
+begin
+  Result := '--config "' + ConfigPath('') + '"';
+  Logs := RemoveBackslashUnlessRoot(Trim(Locations.Values[1]));
+  if Logs <> '' then
+  begin
+    if Copy(Logs, Length(Logs), 1) = '\' then
+      Logs := Logs + '\';
+    Result := Result + ' --log-dir "' + Logs + '"';
+  end;
+end;
+
+procedure ConfigureLauncher();
+var
+  Path, Template, Arguments: String;
+  Contents: AnsiString;
+begin
+  Path := ExpandConstant('{app}\Run-Alta.cmd');
+  if not LoadStringFromFile(Path, Contents) then
+    RaiseException(SysErrorMessage(DLLGetLastError));
+  Template := String(Contents);
+  Arguments := AdapterArguments('');
+  StringChangeEx(Arguments, '%', '%%', True);
+  StringChangeEx(Template, '@AdapterArguments@', Arguments, True);
+  if not SaveStringToFile(Path, Utf8Encode(Template), False) then
+    RaiseException(SysErrorMessage(DLLGetLastError));
+end;
+
+procedure BrowseLogs(Sender: TObject);
+var
+  Logs: String;
+begin
+  Logs := Locations.Values[1];
+  if Logs = '' then
+    Logs := AddBackslash(ConfigDirectory('')) + 'Logs';
+  if BrowseForFolder(CustomMessage('LogDirectory'), Logs, True) then
+    Locations.Values[1] := Logs;
+end;
+
 procedure InitializeWizard();
+var
+  DefaultConfig, AccessHint: String;
 begin
   { A service executable must be installed in the protected Program Files folder. }
   if IsAdminInstallMode then
+  begin
     WizardForm.DirEdit.Text := ExpandConstant(ServiceDirectory);
+    DefaultConfig := ExpandConstant('{commonappdata}\Logibooks\Alta\appsettings.json');
+    AccessHint := CustomMessage('ServiceAccess');
+  end
+  else
+    DefaultConfig := ExpandConstant('{localappdata}\Logibooks\Alta\appsettings.json');
+
+  Locations := CreateInputFilePage(wpSelectDir, CustomMessage('Locations'),
+    CustomMessage('LocationsHint'), AccessHint);
+  Locations.Add(CustomMessage('ConfigFile'), 'JSON|*.json|*.*|*.*', 'json');
+  Locations.Add(CustomMessage('LogDirectory'), '', '');
+  Locations.Buttons[1].OnClick := @BrowseLogs;
+  Locations.Values[0] := GetPreviousData('ConfigFile', DefaultConfig);
+  Locations.Values[1] := GetPreviousData('LogDirectory', '');
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'ConfigFile', ConfigPath(''));
+  SetPreviousData(PreviousDataKey, 'LogDirectory', Trim(Locations.Values[1]));
+end;
+
+function ValidPath(Value: String): Boolean;
+begin
+  Result := (ExtractFileDrive(Value) <> '') and (ExpandFileName(Value) = Value) and
+    (Pos('"', Value) = 0) and (Pos('*', Value) = 0) and (Pos('?', Value) = 0);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Config, Logs: String;
+begin
+  Result := True;
+  if CurPageID <> Locations.ID then
+    Exit;
+  Config := ConfigPath('');
+  Logs := Trim(Locations.Values[1]);
+  if not ValidPath(Config) or (ConfigName('') = '') or DirExists(Config) then
+  begin
+    SuppressibleMsgBox(CustomMessage('InvalidConfig'), mbError, MB_OK, IDOK);
+    Result := False;
+  end
+  else if (Logs <> '') and (not ValidPath(Logs) or FileExists(Logs) or (CompareText(Logs, Config) = 0)) then
+  begin
+    SuppressibleMsgBox(CustomMessage('InvalidLogs'), mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
+function IsAdapterImage(ImagePath: String): Boolean;
+var
+  Executable: String;
+begin
+  Executable := '"' + AdapterPath() + '"';
+  Result := CompareText(Copy(ImagePath + ' ', 1, Length(Executable) + 1), Executable + ' ') = 0;
 end;
 
 function RunAdapter(Command: String): String;
@@ -153,7 +278,7 @@ begin
   ServiceExisted := RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', ImagePath);
   if not ServiceExisted then
     Exit;
-  if CompareText(ImagePath, '"' + AdapterPath() + '"') <> 0 then
+  if not IsAdapterImage(ImagePath) then
   begin
     Result := 'The existing Alta service uses a different executable path. Remove that service before running Setup.';
     Exit;
@@ -175,14 +300,7 @@ end;
 
 function InstallService(): String;
 begin
-  if not SetEnvironmentVariable('LOGIBOOKS_ALTA_CONFIG_PATH',
-      ExpandConstant('{commonappdata}\Logibooks\Alta\appsettings.json')) then
-  begin
-    Result := 'Could not set the service configuration path.';
-    Exit;
-  end;
-
-  Result := RunAdapter('/Install');
+  Result := RunAdapter('/Install ' + AdapterArguments(''));
   if (Result <> '') and not ServiceExisted then
     Log('Service cleanup after failed installation. ' + RunAdapter('/Uninstall'));
 end;
@@ -235,7 +353,7 @@ begin
   if (CurUninstallStep = usUninstall) and IsAdminInstallMode and
      (CompareText(ExpandConstant('{app}'), ExpandConstant(ServiceDirectory)) = 0) and
      RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', ImagePath) and
-     (CompareText(ImagePath, '"' + AdapterPath() + '"') = 0) then
+     IsAdapterImage(ImagePath) then
   begin
     Failure := RunAdapter('/Uninstall');
     if Failure <> '' then

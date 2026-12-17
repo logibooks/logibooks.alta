@@ -20,3 +20,18 @@ Logibooks Alta Adapter is a Windows application that monitors one or more Micros
 - Enable submissions after Core and the adapter support the array-based Alta batch contract.
 - Logs identify database targets by configured name but sanitize connection strings, SQL passwords, Core passwords, and JWTs.
 
+## Configuration and logs
+
+Windows Setup asks for a configuration file and an optional log folder. Accept the defaults to use `%ProgramData%\Logibooks\Alta\appsettings.json` for the service or `%LocalAppData%\Logibooks\Alta\appsettings.json` for the console. Setup preserves existing files, creates missing ones from the template, and remembers the choices for upgrades.
+
+Use either option independently when launching the adapter or registering the service from an elevated shell.
+
+```powershell
+.\Logibooks.Alta.Adapter.exe --config "D:\Alta Data\settings.json" --log-dir "D:\Alta Logs"
+.\Logibooks.Alta.Adapter.exe /Install --config "D:\Alta Data\settings.json" --log-dir "D:\Alta Logs"
+```
+
+`--config` overrides `LOGIBOOKS_ALTA_CONFIG_PATH`. The file must exist for a normal launch. `--log-dir` overrides `Logging:File:Directory` when file logging is enabled. Leave the log folder blank in Setup to use the configured folder, which defaults to `Logs` beside the configuration file. Relative command-line paths resolve from the working directory. `/Install` saves absolute paths for future service starts. Restart an already running service to apply changes.
+
+For existing custom locations, give `LocalService` read access to the configuration file and its folder and modify access to the log folder. The adapter does not write to the Windows Event Log.
+

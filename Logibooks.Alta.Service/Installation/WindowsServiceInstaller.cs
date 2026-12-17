@@ -2,6 +2,7 @@
 // All rights reserved.
 // This file is a part of Logibooks Alta adapter
 
+using Logibooks.Alta.Configuration;
 using System.ServiceProcess;
 using System.Runtime.Versioning;
 
@@ -17,16 +18,25 @@ internal sealed class WindowsServiceInstaller(
     string executablePath,
     IConfigurationProvisioner configurationProvisioner,
     ICommandRunner commandRunner,
-    IServiceStopWaiter serviceStopWaiter) : IWindowsServiceInstaller
+    IServiceStopWaiter serviceStopWaiter,
+    StartupPaths? paths = null,
+    string? previousImagePath = null) : IWindowsServiceInstaller
 {
     private const string ScExecutable = "sc.exe";
 
     public async Task InstallAsync(CancellationToken cancellationToken)
     {
         configurationProvisioner.EnsureConfiguration();
-        await EnsureEventLogSourceAsync(cancellationToken);
-
-        var quotedExecutablePath = $"\"{executablePath}\"";
+        var binaryPath = $"\"{executablePath}\"";
+        if (paths?.ConfigurationFile is { } config)
+        {
+            binaryPath += $" --config \"{config}\"";
+        }
+        if (paths?.LogDirectory is { } logs)
+        {
+            // A trailing backslash on a drive root must not escape the closing quote.
+            binaryPath += $" --log-dir \"{logs}{(logs.EndsWith('\\') ? "\\" : "")}\"";
+        }
 
         var exists = await ServiceExistsAsync(cancellationToken);
         if (!exists)
@@ -34,7 +44,7 @@ internal sealed class WindowsServiceInstaller(
             await RunRequiredAsync(
                 [
                     "create", ServiceConstants.ServiceName,
-                    "binPath=", quotedExecutablePath,
+                    "binPath=", binaryPath,
                     "start=", "delayed-auto",
                     "obj=", "NT AUTHORITY\\LocalService",
                     "DisplayName=", ServiceConstants.DisplayName
@@ -42,10 +52,26 @@ internal sealed class WindowsServiceInstaller(
                 cancellationToken);
         }
 
+        try
+        {
+            await ConfigureAndStartAsync(binaryPath, cancellationToken);
+        }
+        catch when (exists && previousImagePath is not null && previousImagePath != binaryPath)
+        {
+            // Setup restarts the previous service after a failed upgrade.
+            await RunRequiredAsync(
+                ["config", ServiceConstants.ServiceName, "binPath=", previousImagePath],
+                CancellationToken.None);
+            throw;
+        }
+    }
+
+    private async Task ConfigureAndStartAsync(string binaryPath, CancellationToken cancellationToken)
+    {
         await RunRequiredAsync(
             [
                 "config", ServiceConstants.ServiceName,
-                "binPath=", quotedExecutablePath,
+                "binPath=", binaryPath,
                 "start=", "delayed-auto",
                 "obj=", "NT AUTHORITY\\LocalService",
                 "DisplayName=", ServiceConstants.DisplayName
@@ -127,24 +153,6 @@ internal sealed class WindowsServiceInstaller(
         }
 
         throw CreateCommandException("query", result.ExitCode);
-    }
-
-    private async Task EnsureEventLogSourceAsync(CancellationToken cancellationToken)
-    {
-        var result = await commandRunner.RunAsync(
-            "eventcreate.exe",
-            [
-                "/L", "APPLICATION",
-                "/T", "INFORMATION",
-                "/SO", ServiceConstants.DisplayName,
-                "/ID", "1",
-                "/D", $"{ServiceConstants.DisplayName} event source initialized."
-            ],
-            cancellationToken);
-        if (result.ExitCode != 0)
-        {
-            throw CreateCommandException("eventcreate", result.ExitCode);
-        }
     }
 
     private async Task RunRequiredAsync(
