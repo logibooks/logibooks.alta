@@ -10,8 +10,9 @@ using Logibooks.Alta.Installation;
 using Logibooks.Alta.Monitoring;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging.Console;
-using Microsoft.Extensions.Logging.EventLog;
+using Microsoft.Win32;
 using System.Globalization;
+using System.Runtime.Versioning;
 
 return await ProgramEntry.RunAsync(args);
 
@@ -19,6 +20,11 @@ internal static class ProgramEntry
 {
     public static async Task<int> RunAsync(string[] args)
     {
+        if (args.Length > 0 && args[0].Equals("/Install", StringComparison.OrdinalIgnoreCase))
+        {
+            return await RunInstallerCommandAsync(args[0], args[1..]);
+        }
+
         if (args.Length == 1)
         {
             if (string.Equals(args[0], "/Version", StringComparison.OrdinalIgnoreCase) ||
@@ -28,48 +34,58 @@ internal static class ProgramEntry
                 return 0;
             }
 
-            if (string.Equals(args[0], "/Install", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(args[0], "/Uninstall", StringComparison.OrdinalIgnoreCase) ||
+            if (string.Equals(args[0], "/Uninstall", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(args[0], "/Rollback", StringComparison.OrdinalIgnoreCase))
             {
-                return await RunInstallerCommandAsync(args[0]);
+                return await RunInstallerCommandAsync(args[0], []);
             }
         }
 
-        await BuildHost(args).RunAsync();
+        IHost host;
+        try
+        {
+            host = BuildHost(args);
+        }
+        catch (Exception exception) when (exception is ArgumentException or FileNotFoundException)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 1;
+        }
+        await host.RunAsync();
         return 0;
     }
 
-    internal static IHost BuildHost(string[] args)
+    internal static IHost BuildHost(string[] args, bool? windowsService = null)
     {
+        var paths = StartupPaths.Parse(args);
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
         {
             Args = args,
             ContentRootPath = AppContext.BaseDirectory
         });
 
-        var configurationPath = ConfigurationPaths.GetConfigurationPath();
+        var configurationPath = paths.ConfigurationFile ?? ConfigurationPaths.GetConfigurationPath();
         builder.Configuration.AddJsonFile(
             configurationPath,
-            optional: true,
+            optional: paths.ConfigurationFile is null,
             reloadOnChange: true);
         // The external operational file is added after the host defaults, so re-add
         // environment variables last to preserve standard container override behavior.
         builder.Configuration.AddEnvironmentVariables();
+        var logs = RollingFileLogging.GetLogDirectory(
+            builder.Configuration, Path.GetDirectoryName(configurationPath)!, paths.LogDirectory);
         builder.Logging
             .ClearProviders()
             .AddEventSourceLogger()
-            .AddRollingFile(builder.Configuration, Path.GetDirectoryName(configurationPath)!);
+            .AddRollingFile(logs);
         builder.Services.AddSingleton<ILoggerProvider, LocalTimeDebugLoggerProvider>();
 
-        if (OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService())
+        if (OperatingSystem.IsWindows() && (windowsService ?? WindowsServiceHelpers.IsWindowsService()))
         {
-            builder.Services.AddWindowsService(options => options.ServiceName = ServiceConstants.ServiceName);
-            builder.Logging.AddEventLog(new EventLogSettings
-            {
-                LogName = "Application",
-                SourceName = ServiceConstants.DisplayName
-            });
+            // Register only the lifetime. AddWindowsService also installs an Event Log provider.
+            builder.Services.Configure<WindowsServiceLifetimeOptions>(
+                options => options.ServiceName = ServiceConstants.ServiceName);
+            builder.Services.AddSingleton<IHostLifetime>(CreateWindowsServiceLifetime);
         }
         else
         {
@@ -111,6 +127,14 @@ internal static class ProgramEntry
         return builder.Build();
     }
 
+    [SupportedOSPlatform("windows")]
+    private static IHostLifetime CreateWindowsServiceLifetime(IServiceProvider services)
+    {
+        var lifetime = ActivatorUtilities.CreateInstance<WindowsServiceLifetime>(services);
+        lifetime.AutoLog = false;
+        return lifetime;
+    }
+
     private static void AddConsoleLogging(ILoggingBuilder logging)
     {
         var dateTimeFormat = CultureInfo.CurrentCulture.DateTimeFormat;
@@ -130,7 +154,7 @@ internal static class ProgramEntry
             .Configure<JsonConsoleFormatterOptions>(options => options.TimestampFormat ??= "G");
     }
 
-    private static async Task<int> RunInstallerCommandAsync(string command)
+    private static async Task<int> RunInstallerCommandAsync(string command, string[] args)
     {
         try
         {
@@ -142,18 +166,23 @@ internal static class ProgramEntry
 
             var executablePath = Environment.ProcessPath
                 ?? Path.Combine(AppContext.BaseDirectory, "Logibooks.Alta.Adapter.exe");
-            var configurationPath = ConfigurationPaths.GetConfigurationPath();
+            var installing = command.Equals("/Install", StringComparison.OrdinalIgnoreCase);
+            var paths = StartupPaths.Parse(args, installing);
+            var configurationPath = paths.ConfigurationFile ?? ConfigurationPaths.GetConfigurationPath();
 
             var provisioner = new ConfigurationProvisioner(
                 configurationPath,
-                new WindowsFileAclProtector());
+                new WindowsFileAclProtector(),
+                paths.LogDirectory);
             var installer = new WindowsServiceInstaller(
                 executablePath,
                 provisioner,
                 new ProcessCommandRunner(),
-                new WindowsServiceStopWaiter());
+                new WindowsServiceStopWaiter(),
+                paths,
+                installing ? GetServiceImagePath() : null);
 
-            if (string.Equals(command, "/Install", StringComparison.OrdinalIgnoreCase))
+            if (installing)
             {
                 await installer.InstallAsync(CancellationToken.None);
             }
@@ -169,5 +198,13 @@ internal static class ProgramEntry
             Console.Error.WriteLine($"Installer command failed: {exception.Message}");
             return 1;
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? GetServiceImagePath()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(
+            $@"SYSTEM\CurrentControlSet\Services\{ServiceConstants.ServiceName}");
+        return key?.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
     }
 }

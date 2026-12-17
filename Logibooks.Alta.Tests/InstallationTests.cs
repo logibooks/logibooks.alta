@@ -2,6 +2,7 @@
 // All rights reserved.
 // This file is a part of Logibooks Alta adapter
 
+using Logibooks.Alta.Configuration;
 using Logibooks.Alta.Installation;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -37,16 +38,76 @@ public sealed class WindowsServiceInstallerTests
             Assert.That(provisioner.Calls, Is.EqualTo(1));
             Assert.That(commands, Is.EqualTo(new[]
             {
-                "/L", "query", "create", "config", "description", "failure", "failureflag", "start"
+                "query", "create", "config", "description", "failure", "failureflag", "start"
             }));
             Assert.That(create.Arguments, Does.Contain("delayed-auto"));
             Assert.That(create.Arguments, Does.Contain("NT AUTHORITY\\LocalService"));
             Assert.That(create.Arguments, Does.Contain("\"C:\\Program Files\\Logibooks\\Alta\\Logibooks.Alta.Adapter.exe\""));
-            Assert.That(runner.Commands[0].Executable, Is.EqualTo("eventcreate.exe"));
-            Assert.That(runner.Commands[0].Arguments, Does.Contain("Logibooks Alta Adapter"));
+            Assert.That(runner.Commands.Select(command => command.Executable), Is.All.EqualTo("sc.exe"));
             Assert.That(failure.Arguments, Does.Contain("86400"));
             Assert.That(failure.Arguments, Does.Contain("restart/5000/restart/15000/restart/60000"));
         });
+    }
+
+    [Test]
+    public async Task InstallAsync_PersistsQuotedAbsolutePathsOnCreateAndUpdate()
+    {
+        var runner = new RecordingCommandRunner((arguments, _) =>
+            arguments.First() == "query" ? new CommandResult(1060, "", "") : Success());
+        var paths = StartupPaths.Parse(["--config", "custom settings.json", "--log-dir=custom logs/"], installing: true);
+        var installer = new WindowsServiceInstaller(
+            @"C:\Program Files\Alta.exe", new TestProvisioner(), runner, new RecordingServiceStopWaiter(), paths);
+
+        await installer.InstallAsync(CancellationToken.None);
+
+        var expected = "\"C:\\Program Files\\Alta.exe\" " +
+            $"--config \"{Path.GetFullPath("custom settings.json")}\" --log-dir \"{Path.GetFullPath("custom logs")}\"";
+        foreach (var verb in new[] { "create", "config" })
+        {
+            var args = runner.Commands.Single(command => command.Arguments.First() == verb).Arguments.ToArray();
+            Assert.That(args[Array.IndexOf(args, "binPath=") + 1], Is.EqualTo(expected));
+        }
+    }
+
+    [Test]
+    [NonParallelizable]
+    public async Task InstallAsync_PersistsConfigurationFromInstallersEnvironment()
+    {
+        var variable = ConfigurationPaths.ConfigurationPathEnvironmentVariable;
+        var previous = Environment.GetEnvironmentVariable(variable);
+        var configuration = Path.GetFullPath("environment config.json");
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, configuration);
+            var paths = StartupPaths.Parse(["--log-dir", "logs"], installing: true);
+            var runner = new RecordingCommandRunner((_, _) => Success());
+            var installer = new WindowsServiceInstaller(
+                @"C:\Alta.exe", new TestProvisioner(), runner, new RecordingServiceStopWaiter(), paths);
+            await installer.InstallAsync(CancellationToken.None);
+
+            var update = runner.Commands.Single(command => command.Arguments.First() == "config");
+            Assert.That(update.Arguments, Has.Some.Contains($"--config \"{configuration}\""));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
+
+    [Test]
+    public void InstallAsync_RestoresPreviousCommandWhenNewPathsFailToStart()
+    {
+        const string previous = "\"C:\\Alta.exe\" --config \"D:\\Old Folder\\config.json\"";
+        var runner = new RecordingCommandRunner((arguments, _) =>
+            arguments.First() == "start" ? new CommandResult(1053, "", "") : Success());
+        var installer = new WindowsServiceInstaller(
+            @"C:\Alta.exe", new TestProvisioner(), runner, new RecordingServiceStopWaiter(),
+            new StartupPaths(@"D:\New Folder\config.json"), previous);
+
+        Assert.That(async () => await installer.InstallAsync(CancellationToken.None),
+            Throws.InvalidOperationException.With.Message.Contains("1053"));
+        Assert.That(runner.Commands.Last().Arguments,
+            Is.EqualTo(new[] { "config", ServiceConstants.ServiceName, "binPath=", previous }));
     }
 
     [Test]
@@ -198,29 +259,86 @@ public sealed class ConfigurationProvisionerTests
             Assert.That(settings.RootElement.GetProperty("Service").GetProperty("Enabled").GetBoolean(), Is.False);
             Assert.That(settings.RootElement.GetProperty("Logging").GetProperty("File").GetProperty("Enabled").GetBoolean(), Is.True);
             Assert.That(acl.Paths, Is.EqualTo(new[] { (directory, configuration) }));
+            Assert.That(acl.LogDirectory, Is.EqualTo(Path.Combine(directory, "Logs")));
         });
     }
 
-    [Test]
-    public void EnsureConfiguration_PreservesExistingFileDuringUpgrade()
+    [TestCase(true)]
+    [TestCase(false)]
+    public void EnsureConfiguration_TracksAncestorLogFolderBeforeCreatingParents(bool alreadyExists)
+    {
+        var logs = Path.Combine(_root, "Alta");
+        var config = Path.Combine(logs, "nested", "config", "settings.json");
+        if (alreadyExists)
+        {
+            Directory.CreateDirectory(logs);
+        }
+
+        var acl = new RecordingAclProtector();
+        new ConfigurationProvisioner(config, acl, logs).EnsureConfiguration();
+
+        Assert.That(File.Exists(config), Is.True);
+        Assert.That(acl.LogDirectory, Is.EqualTo(logs));
+        Assert.That(acl.NewLogs, Is.EqualTo(!alreadyExists));
+    }
+
+    [TestCase(null, "Archive")]
+    [TestCase("custom logs", "custom logs")]
+    public void EnsureConfiguration_PreservesExistingFileAndProvisionsEffectiveLogs(
+        string? logOverride, string expectedDirectory)
     {
         var directory = Path.Combine(_root, "ProgramData");
         var configuration = Path.Combine(directory, "appsettings.json");
         Directory.CreateDirectory(directory);
-        File.WriteAllText(configuration, "existing-settings");
+        const string existing = """{ "Logging": { "File": { "Enabled": true, "Directory": "Archive" } } }""";
+        File.WriteAllText(configuration, existing);
         var acl = new RecordingAclProtector();
-        var provisioner = new ConfigurationProvisioner(configuration, acl);
+        var provisioner = new ConfigurationProvisioner(
+            configuration, acl, logOverride is null ? null : Path.Combine(directory, logOverride));
 
         provisioner.EnsureConfiguration();
 
-        Assert.That(File.ReadAllText(configuration), Is.EqualTo("existing-settings"));
+        Assert.That(File.ReadAllText(configuration), Is.EqualTo(existing));
         Assert.That(acl.Paths, Has.Count.EqualTo(1));
+        Assert.That(acl.LogDirectory, Is.EqualTo(Path.Combine(directory, expectedDirectory)));
+    }
+
+    [Test]
+    [NonParallelizable]
+    public void EnsureConfiguration_IgnoresInstallerProcessLoggingOverrides()
+    {
+        const string enabled = "Logging__File__Enabled";
+        const string directory = "Logging__File__Directory";
+        var oldEnabled = Environment.GetEnvironmentVariable(enabled);
+        var oldDirectory = Environment.GetEnvironmentVariable(directory);
+        try
+        {
+            Environment.SetEnvironmentVariable(enabled, "false");
+            Environment.SetEnvironmentVariable(directory, "installer-only");
+            var acl = new RecordingAclProtector();
+            new ConfigurationProvisioner(Path.Combine(_root, "settings.json"), acl).EnsureConfiguration();
+
+            Assert.That(acl.LogDirectory, Is.EqualTo(Path.Combine(_root, "Logs")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(enabled, oldEnabled);
+            Environment.SetEnvironmentVariable(directory, oldDirectory);
+        }
     }
 
     private sealed class RecordingAclProtector : IFileAclProtector
     {
         public List<(string Directory, string File)> Paths { get; } = [];
-        public void Protect(string directoryPath, string filePath) => Paths.Add((directoryPath, filePath));
+        public string? LogDirectory { get; private set; }
+        public bool NewLogs { get; private set; }
+
+        public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile, bool newLogs)
+        {
+            LogDirectory = logs;
+            NewLogs = newLogs;
+            Paths.Add((directoryPath, filePath));
+        }
     }
 }
 
@@ -230,9 +348,41 @@ public sealed class ConfigurationProvisionerTests
 public sealed class WindowsFileAclProtectorTests
 {
     [Test]
+    public void Upgrade_ManagesBothDefaultFoldersEvenWhenTheirRolesChange()
+    {
+        var root = Path.GetDirectoryName(ConfigurationPaths.GetDefaultConfigurationPath())!;
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(root), Is.True);
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(Path.Combine(root, "LOGS")), Is.True);
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(Path.Combine(root, "custom")), Is.False);
+    }
+
+    [Test]
+    public void LogDirectory_RestrictsWriteAccessToDirectFilesAndKeepsConfigurationReadOnly()
+    {
+        var folderRules = Rules(WindowsFileAclProtector.CreateDirectorySecurity(isLogDirectory: true));
+        var serviceRules = folderRules.Where(rule => rule.IdentityReference.Value == Sid(WellKnownSidType.LocalServiceSid));
+        var rights = serviceRules.Aggregate((FileSystemRights)0, (mask, rule) => mask | rule.FileSystemRights);
+        Assert.That(rights.HasFlag(FileSystemRights.CreateFiles), Is.True);
+        Assert.That(rights & (FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.CreateDirectories), Is.EqualTo((FileSystemRights)0));
+        Assert.That(serviceRules.Where(rule => rule.FileSystemRights.HasFlag(FileSystemRights.CreateFiles))
+            .All(rule => rule.InheritanceFlags == InheritanceFlags.None), Is.True);
+
+        var creator = RuleFor(folderRules, WellKnownSidType.CreatorOwnerSid);
+        Assert.That(creator.FileSystemRights.HasFlag(FileSystemRights.Modify), Is.True);
+        Assert.That(creator.InheritanceFlags, Is.EqualTo(InheritanceFlags.ObjectInherit));
+        Assert.That(creator.PropagationFlags, Is.EqualTo(PropagationFlags.InheritOnly | PropagationFlags.NoPropagateInherit));
+
+        var file = WindowsFileAclProtector.CreateFileSecurity();
+        Assert.That(file.AreAccessRulesProtected, Is.True);
+        Assert.That(RuleFor(Rules(file), WellKnownSidType.LocalServiceSid).FileSystemRights &
+            (FileSystemRights.WriteData | FileSystemRights.Delete), Is.EqualTo((FileSystemRights)0));
+    }
+
+    [Test]
     public void DirectoryAcl_IsProtectedAndGrantsOnlyRequiredPrincipals()
     {
-        var security = WindowsFileAclProtector.CreateDirectorySecurity();
+        var security = WindowsFileAclProtector.CreateDirectorySecurity(isLogDirectory: false);
         var rules = Rules(security);
 
         Assert.Multiple(() =>
