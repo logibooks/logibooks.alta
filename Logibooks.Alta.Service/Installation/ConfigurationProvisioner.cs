@@ -12,13 +12,13 @@ namespace Logibooks.Alta.Installation;
 
 internal interface IFileAclProtector
 {
-    void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile);
+    void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile, bool newLogs);
 }
 
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsFileAclProtector : IFileAclProtector
 {
-    public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile)
+    public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile, bool newLogs)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -26,32 +26,30 @@ internal sealed class WindowsFileAclProtector : IFileAclProtector
         }
 
         // Never replace the ACL of an existing user-selected folder.
-        var defaultFile = ConfigurationPaths.GetDefaultConfigurationPath();
-        var defaultDirectory = Path.GetDirectoryName(defaultFile)!;
-        if (newDirectory || directoryPath.Equals(defaultDirectory, StringComparison.OrdinalIgnoreCase))
+        var shared = directoryPath.Equals(logs, StringComparison.OrdinalIgnoreCase);
+        if (newDirectory || IsManagedDirectory(directoryPath))
         {
-            new DirectoryInfo(directoryPath).SetAccessControl(CreateDirectorySecurity(directoryPath, logs));
+            new DirectoryInfo(directoryPath).SetAccessControl(CreateDirectorySecurity(isLogDirectory: shared));
         }
-        if (newFile || filePath.Equals(defaultFile, StringComparison.OrdinalIgnoreCase))
+        if (newFile || filePath.Equals(ConfigurationPaths.GetDefaultConfigurationPath(), StringComparison.OrdinalIgnoreCase))
         {
             new FileInfo(filePath).SetAccessControl(CreateFileSecurity());
         }
 
-        if (logs is not null && (!Directory.Exists(logs) ||
-            logs.Equals(Path.Combine(defaultDirectory, ServiceConstants.LogDirectoryName), StringComparison.OrdinalIgnoreCase)))
+        if (logs is not null && !shared && (newLogs || IsManagedDirectory(logs)))
         {
-            Directory.CreateDirectory(logs).SetAccessControl(CreateLogDirectorySecurity());
+            Directory.CreateDirectory(logs).SetAccessControl(CreateDirectorySecurity(isLogDirectory: true));
         }
     }
 
-    internal static DirectorySecurity CreateDirectorySecurity(string directoryPath, string? logs) =>
-        directoryPath.Equals(logs, StringComparison.OrdinalIgnoreCase)
-            ? CreateLogDirectorySecurity()
-            : CreateDirectorySecurity(FileSystemRights.ReadAndExecute);
+    internal static bool IsManagedDirectory(string path)
+    {
+        var root = Path.GetDirectoryName(ConfigurationPaths.GetDefaultConfigurationPath())!;
+        return path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+            path.Equals(Path.Combine(root, ServiceConstants.LogDirectoryName), StringComparison.OrdinalIgnoreCase);
+    }
 
-    internal static DirectorySecurity CreateLogDirectorySecurity() => CreateDirectorySecurity(FileSystemRights.Modify);
-
-    private static DirectorySecurity CreateDirectorySecurity(FileSystemRights localServiceRights)
+    internal static DirectorySecurity CreateDirectorySecurity(bool isLogDirectory)
     {
         var directorySecurity = new DirectorySecurity();
         directorySecurity.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -69,10 +67,21 @@ internal sealed class WindowsFileAclProtector : IFileAclProtector
             AccessControlType.Allow));
         directorySecurity.AddAccessRule(new FileSystemAccessRule(
             Sid(WellKnownSidType.LocalServiceSid),
-            localServiceRights,
+            FileSystemRights.ReadAndExecute,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
             PropagationFlags.None,
             AccessControlType.Allow));
+        if (isLogDirectory)
+        {
+            // Logs can share the configuration directory or be above it. Keep write
+            // access local to the folder and let the creator rotate its own files.
+            directorySecurity.AddAccessRule(new FileSystemAccessRule(
+                Sid(WellKnownSidType.LocalServiceSid), FileSystemRights.CreateFiles, AccessControlType.Allow));
+            directorySecurity.AddAccessRule(new FileSystemAccessRule(
+                Sid(WellKnownSidType.CreatorOwnerSid), FileSystemRights.Modify,
+                InheritanceFlags.ObjectInherit, PropagationFlags.InheritOnly | PropagationFlags.NoPropagateInherit,
+                AccessControlType.Allow));
+        }
         return directorySecurity;
     }
 
@@ -113,19 +122,37 @@ internal sealed class ConfigurationProvisioner(
         var configurationDirectory = Path.GetDirectoryName(configurationPath)
             ?? throw new InvalidOperationException("The configuration path has no parent directory.");
         var newDirectory = !Directory.Exists(configurationDirectory);
-        Directory.CreateDirectory(configurationDirectory);
         var newFile = !File.Exists(configurationPath);
+        var logs = ResolveLogDirectory(configurationDirectory, newFile);
+        // Creating the configuration parents may also create the selected log directory.
+        var newLogs = logs is not null && !Directory.Exists(logs);
+        Directory.CreateDirectory(configurationDirectory);
         if (newFile)
         {
-            using var template = typeof(ConfigurationProvisioner).Assembly.GetManifestResourceStream(
-                ServiceConstants.ConfigurationTemplateFileName)
-                ?? throw new InvalidOperationException("The embedded configuration template is missing.");
+            using var template = OpenTemplate();
             using var destination = new FileStream(configurationPath, FileMode.CreateNew, FileAccess.Write);
             template.CopyTo(destination);
         }
 
+        aclProtector.Protect(configurationDirectory, configurationPath, logs, newDirectory, newFile, newLogs);
+    }
+
+    private static Stream OpenTemplate() =>
+        typeof(ConfigurationProvisioner).Assembly.GetManifestResourceStream(ServiceConstants.ConfigurationTemplateFileName)
+        ?? throw new InvalidOperationException("The embedded configuration template is missing.");
+
+    private string? ResolveLogDirectory(string configurationDirectory, bool newFile)
+    {
         using var configuration = new ConfigurationManager();
-        configuration.AddJsonFile(configurationPath);
+        if (newFile)
+        {
+            using var template = OpenTemplate();
+            configuration.AddJsonStream(template);
+        }
+        else
+        {
+            configuration.AddJsonFile(configurationPath);
+        }
         // LocalService inherits machine settings, not the installing user's shell.
         foreach (var key in new[] { "Logging:File:Enabled", "Logging:File:Directory" })
         {
@@ -136,7 +163,6 @@ internal sealed class ConfigurationProvisioner(
                 configuration[key] = value;
             }
         }
-        var logs = RollingFileLogging.GetLogDirectory(configuration, configurationDirectory, logDirectory);
-        aclProtector.Protect(configurationDirectory, configurationPath, logs, newDirectory, newFile);
+        return RollingFileLogging.GetLogDirectory(configuration, configurationDirectory, logDirectory);
     }
 }

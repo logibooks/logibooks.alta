@@ -263,6 +263,25 @@ public sealed class ConfigurationProvisionerTests
         });
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public void EnsureConfiguration_TracksAncestorLogFolderBeforeCreatingParents(bool alreadyExists)
+    {
+        var logs = Path.Combine(_root, "Alta");
+        var config = Path.Combine(logs, "nested", "config", "settings.json");
+        if (alreadyExists)
+        {
+            Directory.CreateDirectory(logs);
+        }
+
+        var acl = new RecordingAclProtector();
+        new ConfigurationProvisioner(config, acl, logs).EnsureConfiguration();
+
+        Assert.That(File.Exists(config), Is.True);
+        Assert.That(acl.LogDirectory, Is.EqualTo(logs));
+        Assert.That(acl.NewLogs, Is.EqualTo(!alreadyExists));
+    }
+
     [TestCase(null, "Archive")]
     [TestCase("custom logs", "custom logs")]
     public void EnsureConfiguration_PreservesExistingFileAndProvisionsEffectiveLogs(
@@ -312,10 +331,12 @@ public sealed class ConfigurationProvisionerTests
     {
         public List<(string Directory, string File)> Paths { get; } = [];
         public string? LogDirectory { get; private set; }
+        public bool NewLogs { get; private set; }
 
-        public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile)
+        public void Protect(string directoryPath, string filePath, string? logs, bool newDirectory, bool newFile, bool newLogs)
         {
             LogDirectory = logs;
+            NewLogs = newLogs;
             Paths.Add((directoryPath, filePath));
         }
     }
@@ -327,20 +348,41 @@ public sealed class ConfigurationProvisionerTests
 public sealed class WindowsFileAclProtectorTests
 {
     [Test]
-    public void SharedNewDirectory_AllowsLogWritesAndKeepsConfigurationReadOnly()
+    public void Upgrade_ManagesBothDefaultFoldersEvenWhenTheirRolesChange()
     {
-        var folderRules = Rules(WindowsFileAclProtector.CreateDirectorySecurity(@"D:\Alta", @"D:\Alta"));
-        var fileRules = Rules(WindowsFileAclProtector.CreateFileSecurity());
-        Assert.That(RuleFor(folderRules, WellKnownSidType.LocalServiceSid)
-            .FileSystemRights.HasFlag(FileSystemRights.CreateFiles), Is.True);
-        Assert.That(RuleFor(fileRules, WellKnownSidType.LocalServiceSid)
-            .FileSystemRights.HasFlag(FileSystemRights.WriteData), Is.False);
+        var root = Path.GetDirectoryName(ConfigurationPaths.GetDefaultConfigurationPath())!;
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(root), Is.True);
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(Path.Combine(root, "LOGS")), Is.True);
+        Assert.That(WindowsFileAclProtector.IsManagedDirectory(Path.Combine(root, "custom")), Is.False);
+    }
+
+    [Test]
+    public void LogDirectory_RestrictsWriteAccessToDirectFilesAndKeepsConfigurationReadOnly()
+    {
+        var folderRules = Rules(WindowsFileAclProtector.CreateDirectorySecurity(isLogDirectory: true));
+        var serviceRules = folderRules.Where(rule => rule.IdentityReference.Value == Sid(WellKnownSidType.LocalServiceSid));
+        var rights = serviceRules.Aggregate((FileSystemRights)0, (mask, rule) => mask | rule.FileSystemRights);
+        Assert.That(rights.HasFlag(FileSystemRights.CreateFiles), Is.True);
+        Assert.That(rights & (FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.CreateDirectories), Is.EqualTo((FileSystemRights)0));
+        Assert.That(serviceRules.Where(rule => rule.FileSystemRights.HasFlag(FileSystemRights.CreateFiles))
+            .All(rule => rule.InheritanceFlags == InheritanceFlags.None), Is.True);
+
+        var creator = RuleFor(folderRules, WellKnownSidType.CreatorOwnerSid);
+        Assert.That(creator.FileSystemRights.HasFlag(FileSystemRights.Modify), Is.True);
+        Assert.That(creator.InheritanceFlags, Is.EqualTo(InheritanceFlags.ObjectInherit));
+        Assert.That(creator.PropagationFlags, Is.EqualTo(PropagationFlags.InheritOnly | PropagationFlags.NoPropagateInherit));
+
+        var file = WindowsFileAclProtector.CreateFileSecurity();
+        Assert.That(file.AreAccessRulesProtected, Is.True);
+        Assert.That(RuleFor(Rules(file), WellKnownSidType.LocalServiceSid).FileSystemRights &
+            (FileSystemRights.WriteData | FileSystemRights.Delete), Is.EqualTo((FileSystemRights)0));
     }
 
     [Test]
     public void DirectoryAcl_IsProtectedAndGrantsOnlyRequiredPrincipals()
     {
-        var security = WindowsFileAclProtector.CreateDirectorySecurity(@"D:\Alta", @"D:\Alta\Logs");
+        var security = WindowsFileAclProtector.CreateDirectorySecurity(isLogDirectory: false);
         var rules = Rules(security);
 
         Assert.Multiple(() =>
